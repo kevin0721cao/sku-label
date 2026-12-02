@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <meta name="wms-build" content="camera-scan-v1" />
+  <meta name="wms-build" content="camera-scan-v2" />
   <title>仓库扫码入库打印系统 (HM-A300E)</title>
   <!-- 引入 SheetJS 用于解析 Excel/CSV -->
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
@@ -479,8 +479,9 @@
     </div>
     <button type="button" id="btnCamToggle" class="btn btn-primary btn-block" style="margin-top: 10px;">开始扫描</button>
     <div id="camError" class="match-info error cam-error hidden"></div>
+    <div id="camStatus" class="hold-note">点「开始扫描」后，这里会显示有没有认出条码。</div>
     <div id="lastRawLine" class="last-raw">最后扫到：<span id="lastRawValue">—</span></div>
-    <div class="hold-note">对准即扫，扫到会响一声。同一个条码一直对着不会重复打印；换下一个，或把镜头移开再对准，才会再打。</div>
+    <div class="hold-note">认出的内容会马上显示在上面，不管是什么码、校验位对不对。同一个条码一直对着不会连续打印。</div>
 
     <div class="controls-row">
       <div class="qty-control">
@@ -565,8 +566,8 @@
 <svg id="tempBarcodeSvg" class="hidden"></svg>
 
 <script>
-  // camera-scan-v1
-  const WMS_BUILD = 'camera-scan-v1';
+  // camera-scan-v2
+  const WMS_BUILD = 'camera-scan-v2';
 
   // ================= 全局状态 =================
   let skuDatabase = {}; // { "6901234567890": "商品名称A", ... }
@@ -581,6 +582,7 @@
   let lastSubmit = { code: '', at: 0 };
   let torchOn = false;
   let scanSeen = false;
+  let sawDecode = false;
 
   // DOM 元素
   const barcodeInput = document.getElementById('barcodeInput');
@@ -676,6 +678,11 @@
     box.classList.toggle('hidden', !any);
   }
 
+  function setCamStatus(msg) {
+    const el = document.getElementById('camStatus');
+    if (el) el.textContent = msg;
+  }
+
   function stopCamera() {
     if (torchOn && window.CamScanner) {
       CamScanner.torch(false);
@@ -688,6 +695,7 @@
     if (zoom) zoom.classList.add('hidden');
     if (btnCamToggle) btnCamToggle.textContent = '开始扫描';
     if (camWrap) camWrap.classList.remove('flash');
+    setCamStatus('摄像头已关闭');
   }
 
   async function startCamera() {
@@ -697,13 +705,24 @@
       return;
     }
     btnCamToggle.disabled = true;
+    sawDecode = false;
+    setCamStatus('正在打开摄像头…');
     try {
-      await CamScanner.start(camVideo, (code) => {
-        flashCam();
-        submitScan(code);
-      }, { dupMs: scanDupMs(), awayMs: 1500 });
+      await CamScanner.start(camVideo, (payload) => {
+        if (onCameraRead(payload)) flashCam();
+      }, {
+        dupMs: scanDupMs(),
+        awayMs: 1500,
+        onFrame: (info) => {
+          if (sawDecode || !info) return;
+          if (info.frames === 1 || info.frames % 8 === 0) {
+            setCamStatus('摄像头已开，尚未识别到条码（已看 ' + info.frames + ' 帧）');
+          }
+        },
+      });
       camIdle.classList.add('hidden');
       btnCamToggle.textContent = '关闭摄像头';
+      if (!sawDecode) setCamStatus('摄像头已开，尚未识别到条码');
       if (CamScanner.hasTorch()) btnTorch.classList.remove('hidden');
       setupZoom();
       placeGuide();
@@ -755,18 +774,31 @@
     CamScanner.focusAt(x, y);
   });
 
-  function submitScan(raw) {
-    const clean = normalizeScanCode(raw);
-    if (!clean) return;
+  function onCameraRead(payload) {
+    const text = typeof payload === 'string' ? payload : (payload && payload.text);
+    const format = typeof payload === 'string' ? '' : ((payload && payload.format) || '');
+    const print = typeof payload === 'string' ? true : !(payload && payload.print === false);
+    const clean = normalizeScanCode(text);
+    if (!clean) return false;
+    const rawEl = document.getElementById('lastRawValue');
+    if (rawEl) rawEl.textContent = clean;
+    sawDecode = true;
+    setCamStatus('已识别：' + clean + (format ? '（' + format + '）' : ''));
     const now = Date.now();
-    if (clean === lastSubmit.code && (now - lastSubmit.at) < scanDupMs()) {
+    const same = lastSubmit.code === clean;
+    if (same && !print) return false;
+    if (same && print && (now - lastSubmit.at) < scanDupMs()) {
       addLog('忽略重复扫码: ' + clean);
-      return;
+      return false;
     }
     lastSubmit = { code: clean, at: now };
-    const el = document.getElementById('lastRawValue');
-    if (el) el.textContent = clean;
-    handleScannedBarcode(clean);
+    if (format) addLog('识别到 ' + format + '：' + clean, 'ok');
+    handleScannedBarcode(clean, print);
+    return true;
+  }
+
+  function submitScan(raw) {
+    return onCameraRead(raw);
   }
 
   function toggleKeyboard() {
@@ -833,7 +865,7 @@
   }
 
 
-  function handleScannedBarcode(code) {
+  function handleScannedBarcode(code, allowAuto) {
     const cleanCode = normalizeScanCode(code);
     if (!cleanCode) return;
     const found = lookupProducts(cleanCode);
@@ -879,7 +911,7 @@
       return;
     }
 
-    showMatchedAndMaybePrint(cleanCode, found.matches[0], true);
+    showMatchedAndMaybePrint(cleanCode, found.matches[0], allowAuto !== false);
   }
 
   function showMatchedAndMaybePrint(cleanCode, item, allowAuto) {
@@ -1789,6 +1821,7 @@
     importCsvText: (text) => importWorkbook(workbookFromCsvText(text)),
     setPrinter: (ch) => { btCharacteristic = ch; },
     submitScan: (code) => submitScan(code),
+    onCameraRead: (payload) => onCameraRead(payload),
     isManual: () => isManualEntry(),
     stopForLeave: () => stopCamera(),
     browserHintText: (env) => (window.CamScanner ? CamScanner.browserHintText(env) : ''),
