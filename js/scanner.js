@@ -1,11 +1,9 @@
 /* 后置摄像头扫码。
-   iPhone 没有可用的 BarcodeDetector，识别走本地 ZXing。
-   EAN/UPC 校验位失败时仍返回画面上的数字（很多商家 8 位码不是合法 EAN-8）。
-   校验失败的码以及没有强校验的码制，要连续两次一致才交给页面。 */
+   读到什么就立刻把原文字交给页面，不改校验位，也不等第二次一致。
+   同一个码一直对着时，print=false，只用来拦住自动打印。 */
 var CamScanner = (() => {
-  const ROI = { w: 0.9, h: 0.42 };
+  const ROI = { w: 0.94, h: 0.7 };
   const RETAIL = { EAN_8: 1, EAN_13: 1, UPC_A: 1, UPC_E: 1 };
-  const WEAK = { CODE_39: 1, ITF: 1, CODABAR: 1 };
 
   let video = null;
   let stream = null;
@@ -14,6 +12,7 @@ var CamScanner = (() => {
   let timer = null;
   let frame = 0;
   let onCode = null;
+  let onFrame = null;
   let acceptor = null;
   let readers = null;
 
@@ -36,43 +35,23 @@ var CamScanner = (() => {
     return (10 - (sum % 10)) % 10 === text.charCodeAt(text.length - 1) - 48;
   }
 
-  function needsConfirm(text, format) {
-    if (WEAK[format]) return true;
-    if (RETAIL[format] && !gtinOk(text)) return true;
-    return false;
-  }
-
+  // 第一次读到就返回原文。print 只表示「可以自动打印」：同一个码还在画面里时为 false。
   function createAcceptor(opts) {
-    const dupMs = opts && Number.isFinite(Number(opts.dupMs)) ? Number(opts.dupMs) : 700;
     const awayMs = opts && Number.isFinite(Number(opts.awayMs)) ? Number(opts.awayMs) : 1500;
-    let pending = { code: '', n: 0 };
-    let lock = { code: '', at: 0 };
+    let last = { code: '', at: 0 };
     function accept(text, format, now) {
       text = String(text || '').trim();
       if (!text) return null;
       now = Number.isFinite(now) ? now : Date.now();
-      if (lock.code === text && now - lock.at <= awayMs) {
-        lock.at = now;
-        pending = { code: text, n: 2 };
-        return null;
-      }
-      if (needsConfirm(text, format)) {
-        if (pending.code === text) pending.n += 1;
-        else pending = { code: text, n: 1 };
-        if (pending.n < 2) return null;
-      } else {
-        pending = { code: '', n: 0 };
-      }
-      if (lock.code === text && now - lock.at < dupMs) return null;
-      lock = { code: text, at: now };
-      pending = { code: '', n: 0 };
-      return text;
+      const held = last.code === text && (now - last.at) <= awayMs;
+      if (held) last.at = now;
+      else last = { code: text, at: now };
+      return { text: text, format: format || '', print: !held };
     }
     function reset() {
-      pending = { code: '', n: 0 };
-      lock = { code: '', at: 0 };
+      last = { code: '', at: 0 };
     }
-    return { accept, reset, dupMs, awayMs };
+    return { accept, reset, awayMs: awayMs };
   }
 
   function cameraErrorKey(e) {
@@ -190,14 +169,13 @@ var CamScanner = (() => {
     return asRetail(withLenientEan(() => tryDecode(readers.fast, canvas, true)));
   }
 
-  function tryDecode(reader, canvas, thorough) {
+  function tryBinarizers(reader, canvas, kinds) {
     const Z = window.ZXing;
     const lum = new Z.HTMLCanvasElementLuminanceSource(canvas);
-    const bins = [new Z.GlobalHistogramBinarizer(lum)];
-    if (thorough) bins.push(new Z.HybridBinarizer(lum));
-    for (let i = 0; i < bins.length; i++) {
+    for (let i = 0; i < kinds.length; i++) {
+      const bin = kinds[i] === 'hybrid' ? new Z.HybridBinarizer(lum) : new Z.GlobalHistogramBinarizer(lum);
       try {
-        const r = reader.decodeWithState(new Z.BinaryBitmap(bins[i]));
+        const r = reader.decodeWithState(new Z.BinaryBitmap(bin));
         const text = String(r.getText() || '').trim();
         const format = Z.BarcodeFormat[r.getBarcodeFormat()] || '';
         try { reader.reset(); } catch (e) {}
@@ -207,6 +185,19 @@ var CamScanner = (() => {
       }
     }
     return null;
+  }
+
+  function tryDecode(reader, canvas, thorough) {
+    const kinds = thorough ? ['global', 'hybrid'] : ['global'];
+    return tryBinarizers(reader, canvas, kinds);
+  }
+
+  // 相机画面：先严格读，失败再关 EAN/UPC 校验位读。原文原样返回，不改数字。
+  function readLive(canvas, thorough) {
+    const kinds = thorough ? ['hybrid', 'global'] : ['hybrid'];
+    const strict = tryBinarizers(readers.fast, canvas, kinds);
+    if (strict) return { text: strict.text, format: strict.format, lenient: false };
+    return asRetail(withLenientEan(() => tryBinarizers(readers.fast, canvas, ['hybrid'])));
   }
 
   function withLenientEan(fn) {
@@ -240,50 +231,68 @@ var CamScanner = (() => {
     return null;
   }
 
+  const fullCv = document.createElement('canvas');
+  const fullCtx = fullCv.getContext('2d', { willReadFrequently: true });
+
+  function grabOnto(canvas, ctx, sx, sy, sw, sh, scale) {
+    canvas.width = Math.max(1, Math.round(sw * scale));
+    canvas.height = Math.max(1, Math.round(sh * scale));
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  }
+
   function grab(sx, sy, sw, sh, scale) {
-    work.width = Math.max(1, Math.round(sw * scale));
-    work.height = Math.max(1, Math.round(sh * scale));
-    wctx.imageSmoothingEnabled = false;
-    wctx.drawImage(video, sx, sy, sw, sh, 0, 0, work.width, work.height);
-    return work;
+    return grabOnto(work, wctx, sx, sy, sw, sh, scale);
   }
 
   function decodeFrame() {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     if (!vw || !vh) return null;
+    const longEdge = Math.max(vw, vh);
+    const fullScale = Math.min(1, 1200 / longEdge);
+    const full = grabOnto(fullCv, fullCtx, 0, 0, vw, vh, fullScale);
+    let res = readLive(full, true);
+    if (res) return res;
     const sw = Math.max(1, Math.round(vw * ROI.w));
     const sh = Math.max(1, Math.round(vh * ROI.h));
     const sx = Math.max(0, Math.round((vw - sw) / 2));
     const sy = Math.max(0, Math.round((vh - sh) / 2));
-    const up = sw < 1000 ? Math.min(2.2, 1000 / sw) : 1;
+    const up = sw < 1100 ? Math.min(2.2, 1100 / sw) : 1;
     const roi = grab(sx, sy, sw, sh, up);
-    let res = readStrict(roi, false);
-    if (!res && frame % 2 === 0) res = readLenient(roi);
-    if (!res && frame % 4 === 0) {
-      res = readStrict(turn(roi, 1), false) || readLenient(turn(roi, 1));
-      if (!res) res = readStrict(turn(roi, -1), false) || readLenient(turn(roi, -1));
+    res = readLive(roi, false);
+    if (res) return res;
+    const dir = frame % 2 === 0 ? 1 : -1;
+    res = readLive(turn(roi, dir), false);
+    if (res) return res;
+    if (frame % 3 === 0) {
+      res = readLive(turn(roi, -dir), false);
+      if (res) return res;
     }
-    if (!res && frame % 4 === 0) {
-      const s = Math.min(1, 1100 / vw);
-      const full = grab(0, 0, vw, vh, s);
-      res = readStrict(full, false) || readLenient(full);
+    if (frame % 5 === 0) {
+      const qr = tryBinarizers(readers.qr, full, ['hybrid']);
+      if (qr) return { text: qr.text, format: qr.format, lenient: false };
     }
-    if (!res && frame % 6 === 0) res = tryDecode(readers.qr, roi, true);
-    return res;
+    return null;
   }
 
   function tick() {
     if (!running) return;
     if (!document.hidden && video && video.readyState >= 2 && video.videoWidth) {
       frame += 1;
+      let res = null;
       try {
-        const res = decodeFrame();
-        if (res && acceptor) {
-          const code = acceptor.accept(res.text, res.format, Date.now());
-          if (code && onCode) onCode(code, res.format);
+        res = decodeFrame();
+        if (res && acceptor && onCode) {
+          const verdict = acceptor.accept(res.text, res.format, Date.now());
+          if (verdict) onCode(verdict);
         }
       } catch (e) { /* 单帧失败不影响下一帧 */ }
+      if (onFrame) {
+        try { onFrame({ frames: frame, text: res ? res.text : '', format: res ? res.format : '' }); }
+        catch (e2) {}
+      }
     }
     if (running) timer = setTimeout(tick, document.hidden ? 400 : 40);
   }
@@ -324,6 +333,7 @@ var CamScanner = (() => {
     if (running) stop();
     video = videoEl;
     onCode = cb;
+    onFrame = opts && opts.onFrame;
     acceptor = createAcceptor({
       dupMs: opts && opts.dupMs,
       awayMs: opts && opts.awayMs,
@@ -355,6 +365,7 @@ var CamScanner = (() => {
 
   function stop() {
     running = false;
+    onFrame = null;
     if (timer) clearTimeout(timer);
     timer = null;
     if (stream && stream.getTracks) {

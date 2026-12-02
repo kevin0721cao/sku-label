@@ -1,6 +1,6 @@
-// camera-scan-v1
+// camera-scan-v2
 // Retire old service worker: clear caches and unregister so phones load the new index.html.
-const SW_BUILD = 'camera-scan-v1';
+const SW_BUILD = 'camera-scan-v2';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => {
   e.waitUntil((async () => {

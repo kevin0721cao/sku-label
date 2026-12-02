@@ -73,7 +73,7 @@ async function openPage(browser, origin) {
   await page.route('**/*xlsx.full.min.js', (route) => fulfillVendor(route, 'xlsx.full.min.js'));
   await page.route('**/*JsBarcode.all.min.js', (route) => fulfillVendor(route, 'JsBarcode.all.min.js'));
   await page.goto(origin + '/index.html', { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => window.__wms && window.__wms.build === 'camera-scan-v1' && window.CamScanner && window.ZXing);
+  await page.waitForFunction(() => window.__wms && window.__wms.build === 'camera-scan-v2' && window.CamScanner && window.ZXing);
   await page.evaluate((db) => {
     window.__wms.setDatabase(db);
     window.__drawEan = function (digits, kind) {
@@ -389,39 +389,59 @@ test('1D decode keeps invalid check digits and still reads Code 128, Code 39, UP
   assert.equal(raw, '73014661');
 });
 
-test('a held barcode does not repeat, a bad check digit needs two reads, and a new code does not wait', async ({ page }) => {
+test('the first raw read is shown immediately, including a bad check digit, and a held repeat does not print again', async ({ page }) => {
   const out = await page.evaluate(() => {
-    const held = CamScanner.createAcceptor({ dupMs: 700, awayMs: 1500 });
-    const quick = CamScanner.createAcceptor({ dupMs: 700, awayMs: 200 });
+    const gate = CamScanner.createAcceptor({ awayMs: 1500 });
     return {
-      first: held.accept('73014661', 'CODE_128', 0),
-      still: held.accept('73014661', 'CODE_128', 400),
-      later: held.accept('73014661', 'CODE_128', 2000),
-      other: held.accept('1234', 'CODE_128', 2010),
-      bad1: held.accept('73014661', 'EAN_8', 5000),
-      bad2: held.accept('73014661', 'EAN_8', 5040),
-      weak1: held.accept('ABC', 'CODE_39', 8000),
-      weakOther: held.accept('ABD', 'CODE_39', 8020),
-      weak2: held.accept('ABC', 'CODE_39', 8040),
-      weak3: held.accept('ABC', 'CODE_39', 8060),
-      dupBlock: quick.accept('9', 'CODE_128', 0),
-      dupSoon: quick.accept('9', 'CODE_128', 250),
-      dupLater: quick.accept('9', 'CODE_128', 710),
+      bad: gate.accept('73014661', 'EAN_8', 0),
+      held: gate.accept('73014661', 'EAN_8', 80),
+      weak: gate.accept('ABC39', 'CODE_39', 200),
+      again: gate.accept('73014661', 'EAN_8', 2000),
     };
   });
-  assert.equal(out.first, '73014661');
-  assert.equal(out.still, null);
-  assert.equal(out.later, '73014661');
-  assert.equal(out.other, '1234');
-  assert.equal(out.bad1, null);
-  assert.equal(out.bad2, '73014661');
-  assert.equal(out.weak1, null);
-  assert.equal(out.weakOther, null);
-  assert.equal(out.weak2, null);
-  assert.equal(out.weak3, 'ABC');
-  assert.equal(out.dupBlock, '9');
-  assert.equal(out.dupSoon, null);
-  assert.equal(out.dupLater, '9');
+  assert.equal(out.bad.text, '73014661');
+  assert.equal(out.bad.print, true);
+  assert.equal(out.held.text, '73014661');
+  assert.equal(out.held.print, false);
+  assert.equal(out.weak.text, 'ABC39');
+  assert.equal(out.weak.print, true);
+  assert.equal(out.again.text, '73014661');
+  assert.equal(out.again.print, true);
+
+  await page.evaluate(() => {
+    window.__wms.setPrinter({
+      properties: { writeWithoutResponse: true, write: false },
+      writeValueWithoutResponse() { return Promise.resolve(); },
+      writeValue() { return Promise.resolve(); },
+    });
+    window.__wms.onCameraRead({ text: '73014661', format: 'EAN_8', print: true });
+  });
+  await page.waitForFunction(() => document.getElementById('lastRawValue').textContent === '73014661');
+  const shown = await page.locator('#matchInfo').innerText();
+  assert.match(shown, /73014661/);
+  assert.match(shown, /CX-01怀表/);
+  assert.match(await page.locator('#camStatus').innerText(), /已识别：73014661/);
+  assert.match(await page.locator('#camStatus').innerText(), /EAN_8/);
+  assert.equal((await logs(page)).split('匹配成功: 73014661').length - 1, 1);
+  await page.evaluate(() => window.__wms.onCameraRead({ text: '73014661', format: 'EAN_8', print: false }));
+  await page.waitForTimeout(40);
+  assert.equal((await logs(page)).split('匹配成功: 73014661').length - 1, 1);
+  assert.equal(await page.locator('#lastRawValue').innerText(), '73014661');
+
+  await page.evaluate(() => window.__wms.onCameraRead({ text: '999000111', format: 'CODE_128', print: true }));
+  await page.waitForFunction(() => document.getElementById('matchInfo').textContent.includes('未匹配到条码'));
+  assert.equal(await page.locator('#lastRawValue').innerText(), '999000111');
+  assert.match(await page.locator('#matchInfo').innerText(), /999000111/);
+});
+
+test('a running camera says it has not read a barcode yet', async ({ page }) => {
+  await page.click('#btnCamToggle');
+  await page.waitForFunction(() => {
+    const t = document.getElementById('camStatus').textContent;
+    return t.indexOf('尚未识别到条码') >= 0;
+  }, null, { timeout: 4000 });
+  assert.match(await page.locator('#camStatus').innerText(), /摄像头已开，尚未识别到条码/);
+  assert.equal(await page.locator('#lastRawValue').innerText(), '—');
 });
 
 test('next scan updates the UI while the previous print is still sending', async ({ page }) => {
