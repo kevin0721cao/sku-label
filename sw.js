@@ -1,4 +1,6 @@
-// Retire old service worker: clear caches and unregister so the new index.html loads fresh.
+// scan-wedge-v2-header-cols
+// Retire old service worker: clear caches and unregister so phones load the new index.html.
+const SW_BUILD = 'scan-wedge-v2-header-cols';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => {
   e.waitUntil((async () => {

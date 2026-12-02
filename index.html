@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="wms-build" content="scan-wedge-v2-header-cols" />
   <title>仓库扫码入库打印系统 (HM-A300E)</title>
   <!-- 引入 SheetJS 用于解析 Excel/CSV -->
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
@@ -156,6 +157,20 @@
       box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
     }
 
+    .last-raw {
+      margin-top: 8px;
+      font-size: 13px;
+      line-height: 1.4;
+      color: var(--muted);
+      word-break: break-all;
+    }
+
+    #lastRawValue {
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-weight: 700;
+    }
+
     .controls-row {
       display: flex;
       align-items: center;
@@ -218,6 +233,26 @@
       border-color: #bbf7d0;
     }
 
+    .match-info.warn {
+      background: #fffbeb;
+      border-color: #fde68a;
+      color: #92400e;
+    }
+
+    .choice-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    .choice-list .btn {
+      width: 100%;
+      justify-content: flex-start;
+      text-align: left;
+      line-height: 1.35;
+    }
+
     .label-preview-wrapper {
       display: flex;
       flex-direction: column;
@@ -243,6 +278,17 @@
       font-size: 13px;
       color: var(--muted);
       margin-top: 8px;
+    }
+
+    .import-method {
+      margin-top: 8px;
+      font-size: 13px;
+      line-height: 1.45;
+      color: var(--text);
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
     }
 
     .file-upload-box {
@@ -315,8 +361,12 @@
         placeholder="请用扫码枪扫描条码..."
         inputmode="none"
         autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
       />
     </div>
+    <div id="lastRawLine" class="last-raw">最后收到：<span id="lastRawValue">—</span></div>
 
     <div class="controls-row">
       <div class="qty-control">
@@ -360,10 +410,12 @@
     <div class="file-upload-box" onclick="document.getElementById('excelFile').click()">
       <div style="font-weight: 600; color: var(--primary);">+ 点击上传 Excel / CSV 匹配表</div>
       <div style="font-size: 12px; color: var(--muted); margin-top: 4px;">
-        支持 .xlsx / .xls / .csv（第1列：数字条码，第2列：商品名称）
+        支持 .xlsx / .xls / .csv。表头含「条码数字」「商品名称」时按列名定位，否则 A 列条码、B 列名称
       </div>
       <input type="file" id="excelFile" accept=".xlsx,.xls,.csv" class="hidden" />
     </div>
+
+    <div id="importMethodNote" class="import-method">导入方式：尚未导入</div>
 
     <div class="db-stats">
       <span id="dbUpdateTime">尚未导入数据</span>
@@ -385,6 +437,9 @@
 <svg id="tempBarcodeSvg" class="hidden"></svg>
 
 <script>
+  // scan-wedge-v2-header-cols
+  const WMS_BUILD = 'scan-wedge-v2-header-cols';
+
   // ================= 全局状态 =================
   let skuDatabase = {}; // { "6901234567890": "商品名称A", ... }
   let currentMatchedItem = null; // { sku: "", name: "" }
@@ -392,6 +447,23 @@
   // 蓝牙设备与特征值
   let btDevice = null;
   let btCharacteristic = null;
+  // 打印串行队列：下一枪可以立刻查表、响铃、刷新界面，CPCL 在后台按顺序发
+  let printChain = Promise.resolve();
+  let drawSeq = 0;
+
+  // 扫码枪（HID 键盘）状态。回车立即提交；无回车时快速连发后空闲再提交。
+  let manualEntryMode = false;
+  let pendingCode = '';
+  let mirrored = '';
+  let lastCharAt = 0;
+  let burstFast = true;
+  let idleTimer = null;
+  let idleEpoch = 0;
+  let commitGuard = false;
+  let inInput = false;
+  let lastKeyChar = '';
+  let lastKeyAt = 0;
+  let lastSubmit = { code: '', at: 0 };
 
   // DOM 元素
   const barcodeInput = document.getElementById('barcodeInput');
@@ -403,6 +475,23 @@
   const btnReprint = document.getElementById('btnReprint');
   const canvas = document.getElementById('labelCanvas');
   const ctx = canvas.getContext('2d');
+
+  function scanIdleMs() {
+    const n = Number(window.SCAN_IDLE_MS);
+    return Number.isFinite(n) && n >= 0 ? n : 180;
+  }
+  function scanFastGapMs() {
+    const n = Number(window.SCAN_FAST_GAP_MS);
+    return Number.isFinite(n) && n > 0 ? n : 80;
+  }
+  function scanDupMs() {
+    const n = Number(window.SCAN_DUP_MS);
+    return Number.isFinite(n) && n >= 0 ? n : 700;
+  }
+  function scanMinAutoLen() {
+    const n = Number(window.SCAN_MIN_LEN);
+    return Number.isFinite(n) && n >= 1 ? n : 4;
+  }
 
   // ================= 初始化 =================
   window.addEventListener('DOMContentLoaded', () => {
@@ -425,26 +514,44 @@
     focusScannerInput();
   }
 
-  // 切换手动软键盘输入
+  // 切换手动软键盘输入。手输模式不当作扫码枪，不空闲自动提交。
   function toggleKeyboard() {
     if (barcodeInput.getAttribute('inputmode') === 'none') {
       barcodeInput.setAttribute('inputmode', 'text');
+      manualEntryMode = true;
+      cancelIdle();
       barcodeInput.focus();
-      addLog("已切换为屏幕软键盘输入模式");
+      addLog("已切换为屏幕软键盘输入模式（不自动提交）");
     } else {
       barcodeInput.setAttribute('inputmode', 'none');
+      manualEntryMode = false;
       barcodeInput.focus();
       addLog("已切换为蓝牙扫码枪防遮挡模式");
     }
   }
 
+  function isManualEntry() {
+    return manualEntryMode || barcodeInput.getAttribute('inputmode') === 'text';
+  }
+
   // ================= 焦点自动锁定逻辑 =================
   function focusScannerInput() {
-    if (lockFocusChk.checked) {
-      setTimeout(() => {
-        barcodeInput.focus();
-      }, 60);
-    }
+    if (!lockFocusChk.checked) return;
+    setTimeout(() => {
+      try { barcodeInput.focus({ preventScroll: true }); }
+      catch (e) { barcodeInput.focus(); }
+    }, 60);
+  }
+
+  function alertMsg(message) {
+    window.alert(message);
+    focusScannerInput();
+  }
+
+  function confirmMsg(message) {
+    const ok = window.confirm(message);
+    focusScannerInput();
+    return ok;
   }
 
   // 点击页面空白处自动把焦点拉回扫码框
@@ -455,53 +562,291 @@
     }
   });
 
-  // ================= 扫码枪回车监听 =================
-  barcodeInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      const rawCode = barcodeInput.value.trim();
-      barcodeInput.value = ''; // 立即清空，准备下一枪
-      if (rawCode) {
-        handleScannedBarcode(rawCode);
-      }
+  barcodeInput.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (!lockFocusChk.checked) return;
+      const active = document.activeElement;
+      if (isOtherTextField(active)) return;
       focusScannerInput();
-    }
+    }, 80);
   });
 
-  function handleScannedBarcode(code) {
-    // 清理可能存在的首尾不可见字符
-    const cleanCode = code.replace(/[\r\n\t\s]/g, '');
-    const productName = skuDatabase[cleanCode];
+  window.addEventListener('focus', () => focusScannerInput());
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) focusScannerInput();
+  });
 
-    if (!productName) {
+  // ================= 扫码枪：回车立即提交 + 无回车空闲提交 + 页面级捕获 =================
+  function isOtherTextField(el) {
+    if (!el || el === barcodeInput) return false;
+    if (el.isContentEditable) return true;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === 'INPUT') {
+      const type = (el.type || 'text').toLowerCase();
+      const nonText = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'range', 'color', 'hidden', 'image'];
+      return nonText.indexOf(type) === -1;
+    }
+    return false;
+  }
+
+  function isEnterKey(e) {
+    return e.key === 'Enter' || e.key === 'NumpadEnter' || e.keyCode === 13;
+  }
+
+  function cancelIdle() {
+    idleEpoch++;
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function scheduleIdle() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (isManualEntry() || !burstFast) return;
+    const epoch = idleEpoch;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (epoch !== idleEpoch) return;
+      if (isManualEntry() || !burstFast) return;
+      if (normalizeScanCode(pendingCode).length < scanMinAutoLen()) return;
+      commitScan('idle');
+    }, scanIdleMs());
+  }
+
+  function mirrorPending() {
+    mirrored = pendingCode;
+    if (barcodeInput.value !== pendingCode) barcodeInput.value = pendingCode;
+  }
+
+  function appendChars(chars) {
+    if (!chars) return;
+    const now = (window.performance && performance.now) ? performance.now() : Date.now();
+    const gap = lastCharAt ? now - lastCharAt : 0;
+    if (!pendingCode) {
+      burstFast = true;
+    } else if (gap > 800) {
+      pendingCode = '';
+      burstFast = true;
+    } else if (chars.length > 1) {
+      burstFast = true;
+    } else if (gap > scanFastGapMs()) {
+      burstFast = false;
+    }
+    lastCharAt = now;
+    pendingCode += chars;
+    mirrorPending();
+    if (!isManualEntry() && burstFast) scheduleIdle();
+    else cancelIdle();
+  }
+
+  function ingest(text) {
+    const parts = String(text).split(/([\r\n\t])/);
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p === '\r' || p === '\n') commitScan('enter');
+      else if (p === '\t') commitScan('tab');
+      else if (p) appendChars(p);
+    }
+  }
+
+  function pullInputIntoPending() {
+    const val = barcodeInput.value || '';
+    if (!val) return;
+    if (!pendingCode || (val.startsWith(pendingCode) && val.length >= pendingCode.length)) {
+      pendingCode = val;
+    }
+  }
+
+  function showLastRaw(raw, why) {
+    const labels = { enter: '回车', tab: 'Tab', idle: '停顿' };
+    const vis = String(raw)
+      .replace(/\\/g, '\\\\')
+      .replace(/\r/g, '\\r')
+      .replace(/\n/g, '\\n')
+      .replace(/\t/g, '\\t');
+    const el = document.getElementById('lastRawValue');
+    if (el) el.textContent = vis + '（' + (labels[why] || why) + '）';
+  }
+
+  function commitScan(why) {
+    cancelIdle();
+    if (commitGuard) return;
+    pullInputIntoPending();
+    const raw = pendingCode;
+    pendingCode = '';
+    mirrored = '';
+    lastCharAt = 0;
+    burstFast = true;
+    barcodeInput.value = '';
+    if (!raw) return;
+    commitGuard = true;
+    try {
+      showLastRaw(raw, why);
+      const clean = normalizeScanCode(raw);
+      if (!clean) {
+        focusScannerInput();
+        return;
+      }
+      const now = Date.now();
+      if (clean === lastSubmit.code && (now - lastSubmit.at) < scanDupMs()) {
+        addLog('忽略重复扫码: ' + clean);
+        focusScannerInput();
+        return;
+      }
+      lastSubmit = { code: clean, at: now };
+      handleScannedBarcode(clean);
+      focusScannerInput();
+    } finally {
+      commitGuard = false;
+    }
+  }
+
+  // capture-phase: page-wide HID wedge. 其它文本框里的正常打字、以及手输软键盘，不当作条码。
+  document.addEventListener('keydown', (e) => {
+    if (isManualEntry()) {
+      if (isEnterKey(e) && (e.target === barcodeInput || document.activeElement === barcodeInput)) {
+        e.preventDefault();
+        pendingCode = barcodeInput.value;
+        commitScan('enter');
+      }
+      return;
+    }
+    const active = document.activeElement;
+    if (isOtherTextField(active) || isOtherTextField(e.target)) return;
+
+    if (isEnterKey(e)) {
+      if (!pendingCode && !barcodeInput.value && e.target !== barcodeInput && active !== barcodeInput) return;
+      e.preventDefault();
+      e.stopPropagation();
+      pullInputIntoPending();
+      commitScan('enter');
+      return;
+    }
+    if (e.key === 'Tab') {
+      if (!pendingCode && !barcodeInput.value) return;
+      e.preventDefault();
+      e.stopPropagation();
+      pullInputIntoPending();
+      commitScan('tab');
+      return;
+    }
+    if (e.repeat) return;
+    if (e.isComposing || e.key === 'Unidentified' || e.key === 'Process' || e.keyCode === 229) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!e.key || e.key.length !== 1) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    lastKeyChar = e.key;
+    lastKeyAt = (window.performance && performance.now) ? performance.now() : Date.now();
+    appendChars(e.key);
+  }, true);
+
+  document.addEventListener('input', (e) => {
+    if (e.target !== barcodeInput) return;
+    if (inInput) return;
+    const val = barcodeInput.value;
+    if (isManualEntry()) {
+      pendingCode = val;
+      mirrored = val;
+      cancelIdle();
+      return;
+    }
+    if (val === pendingCode || val === mirrored) return;
+    let extra;
+    let reset = false;
+    if (pendingCode && val.startsWith(pendingCode)) extra = val.slice(pendingCode.length);
+    else {
+      extra = val;
+      reset = true;
+    }
+    if (!extra) return;
+    const now = (window.performance && performance.now) ? performance.now() : Date.now();
+    if (extra === lastKeyChar && (now - lastKeyAt) < 40) return;
+    inInput = true;
+    try {
+      if (reset) {
+        pendingCode = '';
+        mirrored = '';
+        lastCharAt = 0;
+        burstFast = true;
+      }
+      ingest(extra);
+    } finally {
+      inInput = false;
+    }
+  }, true);
+
+  function handleScannedBarcode(code) {
+    const cleanCode = normalizeScanCode(code);
+    if (!cleanCode) return;
+    const found = lookupProducts(cleanCode);
+
+    if (found.matches.length > 1) {
+      playBeep(false);
+      currentMatchedItem = null;
+      btnReprint.disabled = true;
+      matchInfo.className = 'match-info warn';
+      const buttons = found.matches.map((m, i) =>
+        '<button type="button" class="btn btn-outline match-choice" data-idx="' + i + '">' +
+          escapeHtml(m.name) +
+          '<br><span style="font-size:12px;font-weight:600;">SKU ' + escapeHtml(m.sku) + '</span></button>'
+      ).join('');
+      matchInfo.innerHTML =
+        '<strong>匹配到 ' + found.matches.length + ' 个不同商品，请选择（不会自动打印）</strong>' +
+        '<div style="font-size:12px;margin-top:4px;">扫描：' + escapeHtml(cleanCode) + '</div>' +
+        '<div class="choice-list">' + buttons + '</div>';
+      const choiceButtons = matchInfo.querySelectorAll('.match-choice');
+      choiceButtons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = parseInt(btn.getAttribute('data-idx'), 10);
+          const picked = found.matches[idx];
+          if (!picked) return;
+          showMatchedAndMaybePrint(cleanCode, picked, false);
+          focusScannerInput();
+        });
+      });
+      addLog('条码 ' + cleanCode + ' 模糊匹配到 ' + found.matches.length + ' 个商品，等待选择', 'err');
+      drawLabelPreview('请选择商品 (' + cleanCode + ')', cleanCode);
+      return;
+    }
+
+    if (!found.matches.length) {
       playBeep(false);
       currentMatchedItem = null;
       btnReprint.disabled = true;
       matchInfo.className = 'match-info error';
-      matchInfo.innerHTML = `<strong>❌ 未匹配到条码：</strong>${cleanCode}<br><span style="font-size:12px;">请检查表格中是否包含此数字条码</span>`;
-      drawLabelPreview("未匹配商品 (" + cleanCode + ")", cleanCode);
-      addLog(`未匹配条码: ${cleanCode}`, 'err');
+      matchInfo.innerHTML = '<strong>❌ 未匹配到条码：</strong>' + escapeHtml(cleanCode) +
+        '<br><span style="font-size:12px;">请检查表格中是否包含此数字条码</span>';
+      drawLabelPreview('未匹配商品 (' + cleanCode + ')', cleanCode);
+      addLog('未匹配条码: ' + cleanCode, 'err');
       return;
     }
 
-    // 匹配成功
+    showMatchedAndMaybePrint(cleanCode, found.matches[0], true);
+  }
+
+  function showMatchedAndMaybePrint(cleanCode, item, allowAuto) {
     playBeep(true);
-    currentMatchedItem = { sku: cleanCode, name: productName };
+    currentMatchedItem = { sku: item.sku, name: item.name };
     btnReprint.disabled = false;
     matchInfo.className = 'match-info ok';
-    matchInfo.innerHTML = `
-      <div style="font-size:12px; color:#15803d;">✅ 匹配成功 (SKU: ${cleanCode})</div>
-      <div style="font-size:16px; font-weight:700; margin-top:2px;">${productName}</div>
-    `;
-
-    // 渲染 60x40mm 画布
-    drawLabelPreview(productName, cleanCode);
-    addLog(`匹配成功: ${cleanCode} -> ${productName}`, 'ok');
-
-    // 自动打印
-    if (autoPrintChk.checked) {
+    const skuLine = item.sku === cleanCode
+      ? '✅ 匹配成功 (SKU: ' + escapeHtml(cleanCode) + ')'
+      : '✅ 匹配成功 (扫描: ' + escapeHtml(cleanCode) + ' → SKU: ' + escapeHtml(item.sku) + ')';
+    matchInfo.innerHTML =
+      '<div style="font-size:12px; color:#15803d;">' + skuLine + '</div>' +
+      '<div style="font-size:16px; font-weight:700; margin-top:2px;">' + escapeHtml(item.name) + '</div>';
+    const drawing = drawLabelOffscreen(item.name, item.sku);
+    addLog('匹配成功: ' + cleanCode + ' -> ' + item.name, 'ok');
+    if (allowAuto && autoPrintChk.checked) {
       const qty = parseInt(printQtyInput.value || 1, 10);
-      printCurrentCanvas(qty);
+      enqueuePrint(drawing, qty);
     }
   }
 
@@ -509,91 +854,243 @@
   btnReprint.addEventListener('click', () => {
     if (!currentMatchedItem) return;
     const qty = parseInt(printQtyInput.value || 1, 10);
-    printCurrentCanvas(qty);
+    const drawing = drawLabelOffscreen(currentMatchedItem.name, currentMatchedItem.sku);
+    enqueuePrint(drawing, qty);
     focusScannerInput();
   });
 
   // 测试打印按钮
   document.getElementById('btnTestPrint').addEventListener('click', () => {
-    drawLabelPreview("测试商品名称 - 汉印HM-A300E连接正常", "6900000000001");
-    printCurrentCanvas(1);
+    const drawing = drawLabelOffscreen("测试商品名称 - 汉印HM-A300E连接正常", "6900000000001");
+    enqueuePrint(drawing, 1);
     focusScannerInput();
   });
 
+  // ================= 条码归一化与容错匹配 =================
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  function normalizeScanCode(raw) {
+    let s = String(raw == null ? '' : raw);
+    s = s.replace(/[\uFF01-\uFF5E]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+    s = s.replace(/[\u0000-\u0020\u007f\u00a0\u200b-\u200f\u2028\u2029\ufeff\u3000]/g, '');
+    return s;
+  }
+
+  function stripLeadingZeros(s) {
+    const t = String(s).replace(/^0+/, '');
+    return t || '0';
+  }
+
+  function gtinCheckDigit(body) {
+    let sum = 0;
+    for (let i = body.length - 1, w = 3; i >= 0; i--, w = w === 3 ? 1 : 3) {
+      sum += (body.charCodeAt(i) - 48) * w;
+    }
+    return String((10 - (sum % 10)) % 10);
+  }
+
+  // UPC-E → UPC-A。8 位（数字系统 + 6 位 + 校验）或扫码枪只输出的 6 位本体。
+  function expandUpcE(code) {
+    if (!/^\d+$/.test(code)) return null;
+    let ns, d, check;
+    if (/^[01]\d{7}$/.test(code)) {
+      ns = code[0];
+      d = code.slice(1, 7);
+      check = code[7];
+    } else if (/^\d{6}$/.test(code)) {
+      ns = '0';
+      d = code;
+      check = null;
+    } else return null;
+    const last = d[5];
+    let body;
+    if (last === '0' || last === '1' || last === '2') body = d.slice(0, 2) + last + '0000' + d.slice(2, 5);
+    else if (last === '3') body = d.slice(0, 3) + '00000' + d.slice(3, 5);
+    else if (last === '4') body = d.slice(0, 4) + '00000' + d[4];
+    else body = d.slice(0, 5) + '0000' + last;
+    const eleven = ns + body;
+    const ck = check != null ? check : gtinCheckDigit(eleven);
+    return eleven + ck;
+  }
+
+  function canonicalKeys(code) {
+    const keys = new Set();
+    if (!code) return keys;
+    if (!/^\d+$/.test(code)) {
+      keys.add(code);
+      return keys;
+    }
+    const forms = new Set([code]);
+    const upc = expandUpcE(code);
+    if (upc) forms.add(upc);
+    forms.forEach((f) => {
+      if (f.length === 12) forms.add('0' + f);
+      if (f.length === 13 && f.charAt(0) === '0') forms.add(f.slice(1));
+    });
+    const snap = Array.from(forms);
+    snap.forEach((f) => {
+      keys.add(f);
+      const z = stripLeadingZeros(f);
+      keys.add(z);
+      const widths = [8, 12, 13, 14];
+      for (let i = 0; i < widths.length; i++) {
+        const L = widths[i];
+        if (z.length <= L) keys.add(z.padStart(L, '0'));
+      }
+    });
+    return keys;
+  }
+
+  function lookupProducts(raw) {
+    const code = normalizeScanCode(raw);
+    if (!code) return { code: code, matches: [], exact: false };
+    if (Object.prototype.hasOwnProperty.call(skuDatabase, code)) {
+      return { code: code, matches: [{ sku: code, name: skuDatabase[code] }], exact: true };
+    }
+    const scanKeys = canonicalKeys(code);
+    const byName = new Map();
+    const names = Object.keys(skuDatabase);
+    for (let i = 0; i < names.length; i++) {
+      const sku = names[i];
+      const name = skuDatabase[sku];
+      const norm = normalizeScanCode(sku);
+      let hit = scanKeys.has(norm) || scanKeys.has(sku);
+      if (!hit && /^\d+$/.test(norm)) {
+        const storedKeys = canonicalKeys(norm);
+        storedKeys.forEach((k) => { if (scanKeys.has(k)) hit = true; });
+      } else if (!hit && scanKeys.has(norm)) {
+        hit = true;
+      }
+      if (!hit) continue;
+      const prev = byName.get(name);
+      if (!prev || skuPreference(sku, code) < skuPreference(prev.sku, code)) {
+        byName.set(name, { sku: sku, name: name });
+      }
+    }
+    return { code: code, matches: Array.from(byName.values()), exact: false };
+  }
+
+  function skuPreference(sku, code) {
+    const n = normalizeScanCode(sku);
+    if (n === code) return 0;
+    if (stripLeadingZeros(n) === stripLeadingZeros(code)) return 1;
+    return 2 + Math.abs(n.length - code.length);
+  }
+
   // ================= 60x40mm 标签 Canvas 绘制 =================
   // 203 DPI 下：60mm = 480px, 40mm = 320px
+  // 每张标签画到自己的离屏画布，下一枪重画预览时不会改掉还在排队的打印内容。
   function drawLabelPreview(productName, barcodeText) {
+    return drawLabelOffscreen(productName, barcodeText);
+  }
+
+  function blitOffscreen(off, seq) {
+    if (!ctx || seq !== drawSeq) return;
+    try { ctx.drawImage(off, 0, 0); } catch (e) {}
+  }
+
+  function paintLabelText(octx, productName) {
     const W = 480;
     const H = 320;
-
-    // 1. 纯白底色
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, W, H);
-
-    // 2. 绘制顶部商品名称（支持自动换行，最多3行）
-    ctx.fillStyle = '#000000';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
+    octx.fillStyle = '#FFFFFF';
+    octx.fillRect(0, 0, W, H);
+    octx.fillStyle = '#000000';
+    octx.textAlign = 'center';
+    octx.textBaseline = 'top';
 
     const maxTextWidth = W - 32;
     let fontSize = 32;
     if (productName.length > 14) fontSize = 28;
     if (productName.length > 24) fontSize = 24;
+    octx.font = 'bold ' + fontSize + 'px "PingFang SC", "Microsoft YaHei", sans-serif';
 
-    ctx.font = `bold ${fontSize}px "PingFang SC", "Microsoft YaHei", sans-serif`;
-
-    const lines = wrapText(ctx, productName, maxTextWidth, 3);
+    const lines = wrapText(octx, productName, maxTextWidth, 3);
     const lineHeight = fontSize + 6;
     const startY = lines.length === 1 ? 26 : (lines.length === 2 ? 18 : 12);
-
     lines.forEach((line, idx) => {
-      ctx.fillText(line, W / 2, startY + idx * lineHeight);
+      octx.fillText(line, W / 2, startY + idx * lineHeight);
     });
 
-    // 分割线
     const dividerY = 128;
-    ctx.strokeStyle = '#000000';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(20, dividerY);
-    ctx.lineTo(W - 20, dividerY);
-    ctx.stroke();
+    octx.strokeStyle = '#000000';
+    octx.lineWidth = 2;
+    octx.beginPath();
+    octx.moveTo(20, dividerY);
+    octx.lineTo(W - 20, dividerY);
+    octx.stroke();
+  }
 
-    // 3. 使用 JsBarcode 生成高清条形码并画到 Canvas 上
-    try {
-      const svgEl = document.getElementById('tempBarcodeSvg');
-      JsBarcode(svgEl, barcodeText, {
-        format: "CODE128",
-        width: 2.6,
-        height: 105,
-        displayValue: true,
-        fontSize: 24,
-        fontOptions: "bold",
-        margin: 0,
-        background: "#ffffff",
-        lineColor: "#000000"
-      });
+  function paintBarcodeFallback(octx, barcodeText) {
+    octx.font = 'bold 28px monospace';
+    octx.fillStyle = '#000000';
+    octx.textAlign = 'center';
+    octx.textBaseline = 'top';
+    octx.fillText(barcodeText, 240, 190);
+  }
 
-      const svgData = new XMLSerializer().serializeToString(svgEl);
-      const img = new Image();
-      const svgBlob = new Blob([svgData], { type: "image/svg+xml;charset=utf-8" });
-      const url = URL.createObjectURL(svgBlob);
+  function drawLabelOffscreen(productName, barcodeText) {
+    const seq = ++drawSeq;
+    const off = document.createElement('canvas');
+    off.width = 480;
+    off.height = 320;
+    const octx = off.getContext('2d');
+    if (!octx) return Promise.resolve(off);
+    paintLabelText(octx, productName);
+    blitOffscreen(off, seq);
 
-      img.onload = function () {
-        // 居中绘制条形码
-        const drawW = Math.min(img.width, W - 30);
-        const drawH = img.height;
-        const drawX = (W - drawW) / 2;
-        const drawY = dividerY + 18;
-        ctx.drawImage(img, drawX, drawY, drawW, drawH);
-        URL.revokeObjectURL(url);
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        blitOffscreen(off, seq);
+        resolve(off);
       };
-      img.src = url;
-    } catch (err) {
-      // 如果条码包含特殊字符导致 CODE128 失败，直接打印大号文字
-      ctx.font = 'bold 28px monospace';
-      ctx.fillText(barcodeText, W / 2, 190);
-    }
+      try {
+        if (typeof JsBarcode !== 'function') throw new Error('no JsBarcode');
+        const svgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        JsBarcode(svgEl, barcodeText, {
+          format: "CODE128",
+          width: 2.6,
+          height: 105,
+          displayValue: true,
+          fontSize: 24,
+          fontOptions: "bold",
+          margin: 0,
+          background: "#ffffff",
+          lineColor: "#000000"
+        });
+        const svgData = new XMLSerializer().serializeToString(svgEl);
+        const img = new Image();
+        const svgBlob = new Blob([svgData], { type: "image/svg+xml;charset=utf-8" });
+        const url = URL.createObjectURL(svgBlob);
+        img.onload = function () {
+          const W = 480;
+          const dividerY = 128;
+          const drawW = Math.min(img.width, W - 30);
+          const drawH = img.height;
+          const drawX = (W - drawW) / 2;
+          const drawY = dividerY + 18;
+          octx.drawImage(img, drawX, drawY, drawW, drawH);
+          URL.revokeObjectURL(url);
+          done();
+        };
+        img.onerror = function () {
+          URL.revokeObjectURL(url);
+          paintBarcodeFallback(octx, barcodeText);
+          done();
+        };
+        img.src = url;
+      } catch (err) {
+        paintBarcodeFallback(octx, barcodeText);
+        done();
+      }
+      setTimeout(done, 400);
+    });
   }
 
   // 中文/英文混合自动换行辅助函数
@@ -625,7 +1122,7 @@
   document.getElementById('btnConnect').addEventListener('click', async () => {
     try {
       if (!navigator.bluetooth) {
-        alert("当前浏览器不支持 Web Bluetooth，请确保在 iPhone 上使用 Bluefy 浏览器打开本网页！");
+        alertMsg("当前浏览器不支持 Web Bluetooth，请确保在 iPhone 上使用 Bluefy 浏览器打开本网页！");
         return;
       }
 
@@ -674,7 +1171,7 @@
 
     } catch (error) {
       addLog(`蓝牙连接失败: ${error.message}`, 'err');
-      alert("蓝牙连接未完成：" + error.message);
+      alertMsg("蓝牙连接未完成：" + error.message);
     }
   });
 
@@ -686,10 +1183,25 @@
     addLog("打印机蓝牙已断开", 'err');
   }
 
-  // 将 Canvas 转换为 CPCL BITMAP 指令并分包发送到打印机
-  async function printCurrentCanvas(copies = 1) {
+  // 后台打印：不 await，扫描处理函数可以马上返回接收下一枪。
+  function enqueuePrint(canvasPromise, copies) {
     if (!btCharacteristic) {
-      alert("请先点击顶部【连接 HM-A300E】按钮连接打印机！");
+      alertMsg("请先点击顶部【连接 HM-A300E】按钮连接打印机！");
+      return;
+    }
+    printChain = printChain
+      .then(() => canvasPromise)
+      .then((off) => printCurrentCanvas(copies, off))
+      .catch((err) => {
+        addLog('打印队列异常: ' + (err && err.message ? err.message : err), 'err');
+      })
+      .finally(() => { focusScannerInput(); });
+  }
+
+  // 将 Canvas 转换为 CPCL BITMAP 指令并分包发送到打印机
+  async function printCurrentCanvas(copies = 1, sourceCanvas) {
+    if (!btCharacteristic) {
+      alertMsg("请先点击顶部【连接 HM-A300E】按钮连接打印机！");
       return;
     }
 
@@ -697,9 +1209,11 @@
     await new Promise(r => setTimeout(r, 60));
 
     try {
-      const W = canvas.width;  // 480 (60mm)
-      const H = canvas.height; // 320 (40mm)
-      const imgData = ctx.getImageData(0, 0, W, H).data;
+      const target = sourceCanvas || canvas;
+      const targetCtx = target.getContext('2d');
+      const W = target.width;  // 480 (60mm) unless tests pass a buffer
+      const H = target.height; // 320 (40mm)
+      const imgData = targetCtx.getImageData(0, 0, W, H).data;
 
       const bytesPerRow = Math.ceil(W / 8); // 480 / 8 = 60 bytes
       const bitmapBytes = new Uint8Array(bytesPerRow * H);
@@ -748,11 +1262,352 @@
       addLog(`已发送打印指令 (${copies}张)`, 'ok');
     } catch (err) {
       addLog(`打印发送异常: ${err.message}`, 'err');
-      alert("打印失败：" + err.message);
+      alertMsg("打印失败：" + err.message);
     }
   }
 
   // ================= Excel / CSV 表格上传解析与本地存储 =================
+  function colLetter(index) {
+    let n = index + 1;
+    let s = '';
+    while (n > 0) {
+      n--;
+      s = String.fromCharCode(65 + (n % 26)) + s;
+      n = Math.floor(n / 26);
+    }
+    return s;
+  }
+
+  function cellPlain(cell) {
+    if (!cell || cell.v == null) return '';
+    if (typeof cell.v === 'string') return cell.v;
+    if (cell.w != null && String(cell.w).trim() !== '') return String(cell.w);
+    return String(cell.v);
+  }
+
+  function normHeaderText(cell) {
+    return cellPlain(cell).replace(/[\u00a0\u3000]/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function sciToDigits(s) {
+    const m = /^([+-]?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(String(s).trim());
+    if (!m) return null;
+    if (m[1] === '-') return null;
+    const intp = m[2];
+    const frac = m[3] || '';
+    const exp = parseInt(m[4], 10);
+    if (!Number.isFinite(exp) || exp < 0) return null;
+    const digits = intp + frac;
+    const point = intp.length + exp;
+    if (point < digits.length) {
+      const rest = digits.slice(point);
+      if (!/^0*$/.test(rest)) return null;
+      return digits.slice(0, point).replace(/^0+(?=\d)/, '');
+    }
+    return (digits + '0'.repeat(point - digits.length)).replace(/^0+(?=\d)/, '');
+  }
+
+  function numberToDigitString(v) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+    if (Object.is(v, -0)) return '0';
+    if (v < 0) return null;
+    if (Number.isSafeInteger(v)) return String(Math.trunc(v));
+    const sci = sciToDigits(String(v));
+    if (sci) return sci;
+    return String(v);
+  }
+
+  function significantCount(sci) {
+    const m = /^[+-]?(\d+)(?:\.(\d+))?[eE][+-]?\d+$/.exec(String(sci).trim());
+    if (!m) return null;
+    const raw = (m[1] + (m[2] || '')).replace(/^0+/, '').replace(/0+$/, '');
+    return raw.length || 1;
+  }
+
+  // 条码列按文本读：保留前导 0；科学计数 / Excel 数字尽量还原成完整数字串。
+  function parseBarcodeCell(cell) {
+    const out = { text: '', suspicious: false, reason: '' };
+    if (!cell || cell.v == null || cell.v === '') return out;
+    const w = cell.w != null ? String(cell.w).trim() : '';
+
+    if (cell.t === 'n' || typeof cell.v === 'number') {
+      const num = Number(cell.v);
+      if (/^\d+$/.test(w)) {
+        const fromNum = numberToDigitString(num);
+        if (fromNum != null && w.replace(/^0+/, '') === fromNum.replace(/^0+/, '')) {
+          out.text = normalizeScanCode(w);
+          return out;
+        }
+      }
+      const digits = numberToDigitString(num);
+      out.text = digits == null ? '' : normalizeScanCode(digits);
+      if (!Number.isSafeInteger(num)) {
+        out.suspicious = true;
+        out.reason = 'precision';
+        return out;
+      }
+      if (/[eE]/.test(w)) {
+        const sig = significantCount(w);
+        const recovered = out.text.replace(/^0+/, '');
+        if (sig != null && recovered.length > sig) {
+          out.suspicious = true;
+          out.reason = 'scientific';
+        }
+      }
+      return out;
+    }
+
+    let s = String(cell.v).replace(/[\u200b\ufeff]/g, '').trim();
+    s = s.replace(/^'+/, '');
+    const formulaText = /^=\s*"([^"]*)"\s*$/.exec(s);
+    if (formulaText) s = formulaText[1];
+    else s = s.replace(/^"|"$/g, '');
+    s = s.trim();
+    if (/^\d+\.0+$/.test(s)) s = s.replace(/\.0+$/, '');
+    if (/^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$/.test(s)) {
+      const d = sciToDigits(s);
+      out.suspicious = true;
+      out.reason = 'scientific';
+      out.text = d ? normalizeScanCode(d) : normalizeScanCode(s);
+      return out;
+    }
+    out.text = normalizeScanCode(s);
+    return out;
+  }
+
+  function cellAt(worksheet, r, c) {
+    if (!worksheet || c < 0) return null;
+    const addr = colLetter(c) + String(r + 1);
+    return worksheet[addr] || null;
+  }
+
+  function decodeSheetRange(ref) {
+    if (typeof XLSX !== 'undefined' && XLSX.utils && XLSX.utils.decode_range) {
+      return XLSX.utils.decode_range(ref);
+    }
+    function decodeCell(addr) {
+      const m = /^([A-Z]+)(\d+)$/i.exec(addr);
+      if (!m) return { r: 0, c: 0 };
+      let col = 0;
+      const letters = m[1].toUpperCase();
+      for (let i = 0; i < letters.length; i++) col = col * 26 + (letters.charCodeAt(i) - 64);
+      return { r: parseInt(m[2], 10) - 1, c: col - 1 };
+    }
+    const parts = String(ref || 'A1').split(':');
+    return { s: decodeCell(parts[0]), e: decodeCell(parts[1] || parts[0]) };
+  }
+
+  function decodeCsvText(u8) {
+    if (u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) return new TextDecoder('utf-8').decode(u8);
+    if (u8[0] === 0xff && u8[1] === 0xfe) return new TextDecoder('utf-16le').decode(u8);
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(u8); }
+    catch (e) {
+      try { return new TextDecoder('gb18030').decode(u8); }
+      catch (e2) { return new TextDecoder('utf-8').decode(u8); }
+    }
+  }
+
+  function parseCsv(text) {
+    text = String(text).replace(/^\uFEFF/, '');
+    const firstLine = text.split(/\r?\n/, 1)[0] || '';
+    let delim = ',';
+    let best = -1;
+    const cands = [',', ';', '\t'];
+    for (let i = 0; i < cands.length; i++) {
+      const n = firstLine.split(cands[i]).length;
+      if (n > best) { best = n; delim = cands[i]; }
+    }
+    const rows = [];
+    let row = [];
+    let field = '';
+    let inQuotes = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (inQuotes) {
+        if (c === '"') {
+          if (text[i + 1] === '"') { field += '"'; i++; }
+          else inQuotes = false;
+        } else field += c;
+      } else if (c === '"' && field === '') {
+        inQuotes = true;
+      } else if (c === delim) {
+        row.push(field);
+        field = '';
+      } else if (c === '\n' || c === '\r') {
+        if (c === '\r' && text[i + 1] === '\n') i++;
+        row.push(field);
+        rows.push(row);
+        row = [];
+        field = '';
+      } else field += c;
+    }
+    if (field !== '' || row.length) {
+      row.push(field);
+      rows.push(row);
+    }
+    return rows;
+  }
+
+  function workbookFromCsvText(text) {
+    const table = parseCsv(text);
+    const ws = {};
+    let maxR = 0;
+    let maxC = 0;
+    let any = false;
+    for (let r = 0; r < table.length; r++) {
+      for (let c = 0; c < table[r].length; c++) {
+        const v = table[r][c];
+        if (v == null || v === '') continue;
+        any = true;
+        if (r > maxR) maxR = r;
+        if (c > maxC) maxC = c;
+        ws[colLetter(c) + String(r + 1)] = { t: 's', v: String(v) };
+      }
+    }
+    ws['!ref'] = 'A1:' + colLetter(any ? maxC : 0) + String((any ? maxR : 0) + 1);
+    return { SheetNames: ['CSV'], Sheets: { CSV: ws } };
+  }
+
+  function setImportMethodNote(msg) {
+    const el = document.getElementById('importMethodNote');
+    if (el) el.textContent = msg;
+  }
+
+  const IMPORT_FALLBACK_MSG = '表头不匹配，使用默认位置：A 列条码、B 列商品名称';
+
+  function importWorkbook(workbook) {
+    if (!workbook || !workbook.SheetNames || !workbook.SheetNames.length) {
+      alertMsg('表格内容为空！');
+      return { ok: false };
+    }
+    const sheetName = workbook.SheetNames[0];
+    const worksheet = workbook.Sheets[sheetName];
+    if (!worksheet || !worksheet['!ref']) {
+      alertMsg('表格内容为空！');
+      return { ok: false };
+    }
+    const range = decodeSheetRange(worksheet['!ref']);
+    const rows = [];
+    for (let R = range.s.r; R <= range.e.r; R++) {
+      const entries = [];
+      let any = false;
+      for (let C = range.s.c; C <= range.e.c; C++) {
+        const cell = cellAt(worksheet, R, C);
+        if (cell && cell.v != null && String(cell.v).trim() !== '') any = true;
+        entries.push({ col: C, cell: cell });
+      }
+      rows.push({ r: R, entries: entries, any: any });
+    }
+    if (!rows.length || !rows.some((row) => row.any)) {
+      alertMsg('表格内容为空！');
+      return { ok: false };
+    }
+
+    const firstIdx = rows.findIndex((row) => row.any);
+    let bCol = -1;
+    let nCol = -1;
+    const headerEntries = rows[firstIdx].entries;
+    for (let i = 0; i < headerEntries.length; i++) {
+      const h = normHeaderText(headerEntries[i].cell);
+      // 同名表头出现多次时用最先的一列
+      if (bCol < 0 && h === '条码数字') bCol = headerEntries[i].col;
+      if (nCol < 0 && h === '商品名称') nCol = headerEntries[i].col;
+    }
+    const headerMode = bCol >= 0 && nCol >= 0;
+    const methodMsg = headerMode
+      ? ('按表头定位：条码列=' + colLetter(bCol) + '列（表头「条码数字」），名称列=' + colLetter(nCol) + '列（表头「商品名称」）')
+      : IMPORT_FALLBACK_MSG;
+
+    const newMap = {};
+    let count = 0;
+    let suspicious = 0;
+    const suspiciousRows = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (headerMode && i <= firstIdx) continue;
+      const bCell = headerMode ? cellAt(worksheet, row.r, bCol) : cellAt(worksheet, row.r, 0);
+      const nCell = headerMode ? cellAt(worksheet, row.r, nCol) : cellAt(worksheet, row.r, 1);
+      const parsed = parseBarcodeCell(bCell);
+      const rawName = cellPlain(nCell).trim();
+      if (!headerMode && i === 0) {
+        const rawSku = parsed.text;
+        if (
+          rawSku.toLowerCase().includes('sku') ||
+          rawSku.includes('条码') ||
+          rawSku.includes('编码') ||
+          rawName.includes('名称') ||
+          rawName.includes('品名')
+        ) {
+          continue;
+        }
+      }
+      if (parsed.suspicious) {
+        suspicious++;
+        suspiciousRows.push(row.r + 1);
+      }
+      if (!parsed.text || !rawName) continue;
+      newMap[parsed.text] = rawName;
+      count++;
+    }
+
+    if (count === 0) {
+      const msg = headerMode
+        ? '未在表格中读取到有效数据。已按表头「条码数字」「商品名称」定位列，但这两列没有有效的条码和商品名称。'
+        : '未在表格中读取到有效数据，请确保第1列为数字条码，第2列为商品名称。';
+      alertMsg(msg);
+      const emptyResult = { ok: false, headerMode: headerMode, methodMsg: methodMsg, count: 0, suspicious: suspicious };
+      window.__wms.lastImport = emptyResult;
+      return emptyResult;
+    }
+
+    skuDatabase = newMap;
+    const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
+    const note = suspicious > 0
+      ? (methodMsg + '（可疑条码 ' + suspicious + ' 行，已尽量还原）')
+      : methodMsg;
+    localStorage.setItem('wms_sku_db', JSON.stringify(skuDatabase));
+    localStorage.setItem('wms_sku_db_time', nowStr);
+    localStorage.setItem('wms_sku_import_method', note);
+    updateDbUI(count, nowStr);
+    setImportMethodNote(note);
+    addLog(methodMsg, 'ok');
+    addLog('成功导入表格，共 ' + count + ' 条 SKU 数据', 'ok');
+    if (suspicious > 0) {
+      addLog('有 ' + suspicious + ' 行条码格式可疑（科学计数或数字精度），已尽量还原为完整数字', 'err');
+    }
+    let alertText = '导入成功！共加载 ' + count + ' 条商品数据。\n' + methodMsg;
+    if (suspicious > 0) alertText += '\n其中 ' + suspicious + ' 行条码格式可疑，已尽量还原。';
+    alertMsg(alertText);
+    const result = {
+      ok: true,
+      count: count,
+      suspicious: suspicious,
+      suspiciousRows: suspiciousRows,
+      headerMode: headerMode,
+      methodMsg: methodMsg,
+      note: note
+    };
+    window.__wms.lastImport = result;
+    return result;
+  }
+
+  function importArrayBuffer(buf, fileName) {
+    const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    const isZip = data.length >= 2 && data[0] === 0x50 && data[1] === 0x4b;
+    const isOle = data.length >= 2 && data[0] === 0xd0 && data[1] === 0xcf;
+    const name = String(fileName || '').toLowerCase();
+    if (!isZip && !isOle) {
+      const text = decodeCsvText(data);
+      if (name.endsWith('.csv') || name.endsWith('.txt') || /[,;\t]/.test(text.slice(0, 4000))) {
+        return importWorkbook(workbookFromCsvText(text));
+      }
+    }
+    if (typeof XLSX === 'undefined') throw new Error('Excel 组件未加载');
+    const workbook = XLSX.read(data, { type: 'array', cellText: true, cellNF: true, raw: true });
+    return importWorkbook(workbook);
+  }
+
   document.getElementById('excelFile').addEventListener('change', function (e) {
     const file = e.target.files[0];
     if (!file) return;
@@ -760,58 +1615,9 @@
     const reader = new FileReader();
     reader.onload = function (evt) {
       try {
-        const data = new Uint8Array(evt.target.result);
-        const workbook = XLSX.read(data, { type: 'array' });
-        const firstSheetName = workbook.SheetNames[0];
-        const worksheet = workbook.Sheets[firstSheetName];
-
-        // 转为二维数组
-        const rows = XLSX.utils.sheet_to_json(worksheet, { header: 1 });
-        if (!rows || rows.length === 0) {
-          alert("表格内容为空！");
-          return;
-        }
-
-        const newMap = {};
-        let count = 0;
-
-        rows.forEach((row, index) => {
-          if (!row || row.length < 2) return;
-          let rawSku = String(row[0] ?? '').trim();
-          let rawName = String(row[1] ?? '').trim();
-
-          if (!rawSku || !rawName) return;
-
-          // 自动跳过第一行表头（例如 "SKU"、"条码"、"商品名称"）
-          if (index === 0 && (
-            rawSku.toLowerCase().includes('sku') ||
-            rawSku.includes('条码') ||
-            rawSku.includes('编码') ||
-            rawName.includes('名称') ||
-            rawName.includes('品名')
-          )) {
-            return;
-          }
-
-          newMap[rawSku] = rawName;
-          count++;
-        });
-
-        if (count === 0) {
-          alert("未在表格中读取到有效数据，请确保第1列为数字条码，第2列为商品名称。");
-          return;
-        }
-
-        skuDatabase = newMap;
-        const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
-        localStorage.setItem('wms_sku_db', JSON.stringify(skuDatabase));
-        localStorage.setItem('wms_sku_db_time', nowStr);
-
-        updateDbUI(count, nowStr);
-        addLog(`成功导入表格，共 ${count} 条 SKU 数据`, 'ok');
-        alert(`导入成功！共加载 ${count} 条商品数据。`);
+        importArrayBuffer(evt.target.result, file.name);
       } catch (err) {
-        alert("解析表格失败：" + err.message);
+        alertMsg("解析表格失败：" + err.message);
         addLog(`表格解析失败: ${err.message}`, 'err');
       } finally {
         e.target.value = ''; // 允许重复上传同一文件
@@ -825,6 +1631,8 @@
     try {
       const saved = localStorage.getItem('wms_sku_db');
       const savedTime = localStorage.getItem('wms_sku_db_time');
+      const savedMethod = localStorage.getItem('wms_sku_import_method');
+      if (savedMethod) setImportMethodNote(savedMethod);
       if (saved) {
         skuDatabase = JSON.parse(saved);
         const count = Object.keys(skuDatabase).length;
@@ -842,18 +1650,20 @@
   }
 
   function clearDatabase() {
-    if (!confirm("确定要清空当前保存的所有 SKU 匹配数据吗？")) return;
+    if (!confirmMsg("确定要清空当前保存的所有 SKU 匹配数据吗？")) return;
     skuDatabase = {};
     localStorage.removeItem('wms_sku_db');
     localStorage.removeItem('wms_sku_db_time');
+    localStorage.removeItem('wms_sku_import_method');
     updateDbUI(0, '已清空');
+    setImportMethodNote('导入方式：尚未导入');
     addLog("已清空本地 SKU 数据库");
     focusScannerInput();
   }
 
-  // 下载标准 CSV 模板
+  // 下载标准 CSV 模板（表头用「条码数字」「商品名称」，条码按文本保留前导 0）
   function exportSampleCSV() {
-    const csvContent = "\uFEFF数字条码SKU,商品名称\n6901234567890,加厚抽纸整箱装 24包\n6909876543210,厨房重油污清洁剂 500ml\n";
+    const csvContent = "\uFEFF条码数字,商品名称\n06901234567890,加厚抽纸整箱装 24包\n6909876543210,厨房重油污清洁剂 500ml\n";
     const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -899,6 +1709,26 @@
       list.removeChild(list.lastChild);
     }
   }
+
+  window.__wms = {
+    build: WMS_BUILD,
+    lookup: (code) => lookupProducts(code),
+    normalize: normalizeScanCode,
+    parseBarcodeCell: parseBarcodeCell,
+    expandUpcE: expandUpcE,
+    colLetter: colLetter,
+    sciToDigits: sciToDigits,
+    canonicalKeys: (code) => Array.from(canonicalKeys(normalizeScanCode(code))),
+    setDatabase: (map) => { skuDatabase = Object.assign({}, map); },
+    getDatabase: () => Object.assign({}, skuDatabase),
+    importWorkbook: importWorkbook,
+    importArrayBuffer: importArrayBuffer,
+    importCsvText: (text) => importWorkbook(workbookFromCsvText(text)),
+    setPrinter: (ch) => { btCharacteristic = ch; },
+    getPending: () => pendingCode,
+    isManual: () => isManualEntry(),
+    lastImport: null
+  };
 </script>
 </body>
 </html>
