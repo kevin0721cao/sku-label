@@ -3,14 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <meta name="wms-build" content="camera-scan-v2" />
+  <meta name="wms-build" content="scan-wedge-v3-gun" />
   <title>仓库扫码入库打印系统 (HM-A300E)</title>
   <!-- 引入 SheetJS 用于解析 Excel/CSV -->
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <!-- 引入 JsBarcode 用于生成标准条形码 -->
   <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
-  <script src="vendor/zxing.min.js"></script>
-  <script src="js/scanner.js"></script>
   <style>
     :root {
       --primary: #2563eb;
@@ -323,122 +321,6 @@
     .log-item.err { border-left-color: var(--danger); color: var(--danger); }
     .log-item.ok { border-left-color: var(--success); }
 
-    .browser-hint {
-      margin: 8px 0 0;
-      font-size: 13px;
-      line-height: 1.45;
-      color: var(--text);
-    }
-
-    .cam-wrap {
-      position: relative;
-      margin-top: 10px;
-      background: #0f172a;
-      border-radius: 12px;
-      overflow: hidden;
-      height: 34vh;
-      min-height: 210px;
-      max-height: 280px;
-    }
-
-    .cam-wrap video {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      display: block;
-      background: #0f172a;
-    }
-
-    .cam-guide {
-      position: absolute;
-      left: 6%;
-      right: 6%;
-      top: 28%;
-      bottom: 28%;
-      border: 2px solid rgba(255,255,255,0.92);
-      border-radius: 10px;
-      pointer-events: none;
-      box-shadow: 0 0 0 2000px rgba(0,0,0,0.18);
-    }
-
-    .cam-line {
-      position: absolute;
-      left: 4%;
-      right: 4%;
-      top: 50%;
-      height: 2px;
-      background: #ef4444;
-      box-shadow: 0 0 8px #ef4444;
-    }
-
-    .cam-idle {
-      position: absolute;
-      inset: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 16px;
-      text-align: center;
-      color: #e2e8f0;
-      font-size: 14px;
-      line-height: 1.45;
-      background: rgba(15, 23, 42, 0.55);
-    }
-
-    .cam-torch {
-      position: absolute;
-      top: 8px;
-      left: 8px;
-      z-index: 2;
-      border: 0;
-      border-radius: 999px;
-      background: rgba(0,0,0,0.55);
-      color: #fff;
-      font-size: 14px;
-      font-weight: 700;
-      padding: 8px 12px;
-    }
-
-    .cam-wrap.flash {
-      box-shadow: inset 0 0 0 4px #16a34a;
-    }
-
-    .cam-zoom {
-      display: flex;
-      gap: 8px;
-      margin-top: 8px;
-    }
-
-    .cam-zoom button.on {
-      background: var(--primary);
-      color: #fff;
-      border-color: var(--primary);
-    }
-
-    .cam-error {
-      margin-top: 8px;
-    }
-
-    .manual-form {
-      display: flex;
-      gap: 8px;
-      margin-top: 8px;
-      align-items: center;
-    }
-
-    .manual-form .scan-input {
-      flex: 1;
-      font-size: 18px;
-      padding: 10px 12px;
-    }
-
-    .hold-note {
-      margin-top: 8px;
-      font-size: 12px;
-      line-height: 1.45;
-      color: var(--muted);
-    }
-
     .hidden { display: none !important; }
   </style>
 </head>
@@ -450,7 +332,7 @@
     <div class="header-bar">
       <div>
         <h1 class="title">入库贴标打印 (60×40mm)</h1>
-        <div style="font-size: 12px; color: var(--muted); margin-top: 2px;">汉印 HM-A300E · 后置摄像头扫码</div>
+        <div style="font-size: 12px; color: var(--muted); margin-top: 2px;">适配汉印 HM-A300E + 蓝牙扫码枪</div>
       </div>
       <span id="btStatus" class="badge">未连接打印机</span>
     </div>
@@ -460,28 +342,31 @@
     </div>
   </div>
 
-  <!-- 2. 后置摄像头扫码 -->
-  <div class="card scan-box" id="scanCard">
+  <!-- 2. 扫码枪核心作业区 -->
+  <div class="card scan-box">
     <div class="header-bar">
-      <span style="font-weight: 700; color: var(--primary-dark);">📷 摄像头扫码</span>
+      <span style="font-weight: 700; color: var(--primary-dark);">🔫 扫码枪输入区</span>
+      <label class="switch-label">
+        <input type="checkbox" id="lockFocusChk" checked />
+        <span>自动锁定焦点</span>
+      </label>
     </div>
-    <p id="browserHint" class="browser-hint">用后置摄像头对准商品上的条码。</p>
 
-    <div id="camWrap" class="cam-wrap">
-      <video id="camVideo" playsinline webkit-playsinline muted disablepictureinpicture></video>
-      <div id="camGuide" class="cam-guide"><div class="cam-line"></div></div>
-      <div id="camIdle" class="cam-idle">点下方「开始扫描」，把商品条码横放进框里</div>
-      <button type="button" id="btnTorch" class="cam-torch hidden">手电筒</button>
+    <div class="scan-input-wrap">
+      <!-- inputmode="none" 防止 iOS 弹出软键盘遮挡屏幕，点击右侧键盘图标可手动输入 -->
+      <input
+        type="text"
+        id="barcodeInput"
+        class="scan-input"
+        placeholder="请用扫码枪扫描条码..."
+        inputmode="none"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+      />
     </div>
-    <div id="camZoom" class="cam-zoom hidden">
-      <button type="button" class="btn btn-outline btn-sm" data-z="1">1×</button>
-      <button type="button" class="btn btn-outline btn-sm" data-z="2">2×</button>
-    </div>
-    <button type="button" id="btnCamToggle" class="btn btn-primary btn-block" style="margin-top: 10px;">开始扫描</button>
-    <div id="camError" class="match-info error cam-error hidden"></div>
-    <div id="camStatus" class="hold-note">点「开始扫描」后，这里会显示有没有认出条码。</div>
-    <div id="lastRawLine" class="last-raw">最后扫到：<span id="lastRawValue">—</span></div>
-    <div class="hold-note">认出的内容会马上显示在上面，不管是什么码、校验位对不对。同一个条码一直对着不会连续打印。</div>
+    <div id="lastRawLine" class="last-raw">最后收到：<span id="lastRawValue">—</span></div>
 
     <div class="controls-row">
       <div class="qty-control">
@@ -496,28 +381,14 @@
         <span>匹配成功自动打印</span>
       </label>
 
-      <button type="button" id="btnManual" class="btn btn-outline btn-sm">⌨️ 手输</button>
+      <button type="button" class="btn btn-outline btn-sm" onclick="toggleKeyboard()">⌨️ 手输</button>
     </div>
-    <form id="manualForm" class="manual-form hidden" autocomplete="off">
-      <input
-        type="text"
-        id="barcodeInput"
-        class="scan-input"
-        placeholder="输入条码数字"
-        inputmode="text"
-        autocomplete="off"
-        autocorrect="off"
-        autocapitalize="off"
-        spellcheck="false"
-      />
-      <button type="submit" id="btnManualSubmit" class="btn btn-primary">确定</button>
-    </form>
   </div>
 
   <!-- 3. 当前匹配结果与标签实时预览 -->
   <div class="card result-area">
     <div id="matchInfo" class="match-info">
-      点「开始扫描」，用后置摄像头对准商品条码。
+      等待扫描条码...
     </div>
 
     <div class="label-preview-wrapper">
@@ -566,8 +437,8 @@
 <svg id="tempBarcodeSvg" class="hidden"></svg>
 
 <script>
-  // camera-scan-v2
-  const WMS_BUILD = 'camera-scan-v2';
+  // scan-wedge-v3-gun
+  const WMS_BUILD = 'scan-wedge-v3-gun';
 
   // ================= 全局状态 =================
   let skuDatabase = {}; // { "6901234567890": "商品名称A", ... }
@@ -576,17 +447,27 @@
   // 蓝牙设备与特征值
   let btDevice = null;
   let btCharacteristic = null;
-  // 打印串行队列：下一次扫描可以立刻查表、响铃、刷新界面，CPCL 在后台按顺序发
+  // 打印串行队列：下一枪可以立刻查表、响铃、刷新界面，CPCL 在后台按顺序发
   let printChain = Promise.resolve();
   let drawSeq = 0;
+
+  // 扫码枪（HID 键盘）状态。回车立即提交；无回车时快速连发后空闲再提交。
+  let manualEntryMode = false;
+  let pendingCode = '';
+  let mirrored = '';
+  let lastCharAt = 0;
+  let burstFast = true;
+  let idleTimer = null;
+  let idleEpoch = 0;
+  let commitGuard = false;
+  let inInput = false;
+  let lastKeyChar = '';
+  let lastKeyAt = 0;
   let lastSubmit = { code: '', at: 0 };
-  let torchOn = false;
-  let scanSeen = false;
-  let sawDecode = false;
 
   // DOM 元素
   const barcodeInput = document.getElementById('barcodeInput');
-  const manualForm = document.getElementById('manualForm');
+  const lockFocusChk = document.getElementById('lockFocusChk');
   const autoPrintChk = document.getElementById('autoPrintChk');
   const printQtyInput = document.getElementById('printQty');
   const reprintQtyText = document.getElementById('reprintQtyText');
@@ -594,264 +475,32 @@
   const btnReprint = document.getElementById('btnReprint');
   const canvas = document.getElementById('labelCanvas');
   const ctx = canvas.getContext('2d');
-  const camVideo = document.getElementById('camVideo');
-  const camWrap = document.getElementById('camWrap');
-  const camIdle = document.getElementById('camIdle');
-  const camError = document.getElementById('camError');
-  const btnCamToggle = document.getElementById('btnCamToggle');
-  const btnTorch = document.getElementById('btnTorch');
 
+  function scanIdleMs() {
+    const n = Number(window.SCAN_IDLE_MS);
+    return Number.isFinite(n) && n >= 0 ? n : 180;
+  }
+  function scanFastGapMs() {
+    const n = Number(window.SCAN_FAST_GAP_MS);
+    return Number.isFinite(n) && n > 0 ? n : 80;
+  }
   function scanDupMs() {
     const n = Number(window.SCAN_DUP_MS);
     return Number.isFinite(n) && n >= 0 ? n : 700;
   }
-
-  function focusScannerInput() {}
-
-  function alertMsg(message) {
-    window.alert(message);
+  function scanMinAutoLen() {
+    const n = Number(window.SCAN_MIN_LEN);
+    return Number.isFinite(n) && n >= 1 ? n : 4;
   }
 
-  function confirmMsg(message) {
-    return window.confirm(message);
-  }
-
-  function showCamError(msg) {
-    camError.textContent = msg;
-    camError.classList.remove('hidden');
-    addLog(msg, 'err');
-  }
-
-  function clearCamError() {
-    camError.textContent = '';
-    camError.classList.add('hidden');
-  }
-
-  function setBrowserHint() {
-    const el = document.getElementById('browserHint');
-    if (!el || !window.CamScanner) return;
-    el.textContent = CamScanner.browserHintText();
-  }
-
-  function placeGuide() {
-    const guide = document.getElementById('camGuide');
-    if (!guide || !camWrap || !window.CamScanner) return;
-    const size = CamScanner.videoSize();
-    const vw = size[0];
-    const vh = size[1];
-    if (!vw || !vh) return;
-    const W = camWrap.clientWidth;
-    const H = camWrap.clientHeight;
-    if (!W || !H) return;
-    const sc = Math.max(W / vw, H / vh);
-    const dw = vw * sc;
-    const dh = vh * sc;
-    const ox = (W - dw) / 2;
-    const oy = (H - dh) / 2;
-    const rw = vw * CamScanner.ROI.w * sc;
-    const rh = vh * CamScanner.ROI.h * sc;
-    const l = Math.max(4, ox + (dw - rw) / 2);
-    const t = Math.max(4, oy + (dh - rh) / 2);
-    guide.style.left = l + 'px';
-    guide.style.top = t + 'px';
-    guide.style.right = Math.max(4, W - l - rw) + 'px';
-    guide.style.bottom = Math.max(4, H - t - rh) + 'px';
-  }
-
-  function flashCam() {
-    camWrap.classList.add('flash');
-    setTimeout(() => camWrap.classList.remove('flash'), 280);
-  }
-
-  function setupZoom() {
-    const box = document.getElementById('camZoom');
-    if (!box || !window.CamScanner) return;
-    const z = CamScanner.zoomRange();
-    if (!z) { box.classList.add('hidden'); return; }
-    let any = false;
-    box.querySelectorAll('button').forEach((b) => {
-      const v = Number(b.dataset.z);
-      const hide = v < z.min - 0.05 || v > z.max + 0.05;
-      b.classList.toggle('hidden', hide);
-      if (!hide) any = true;
-    });
-    box.classList.toggle('hidden', !any);
-  }
-
-  function setCamStatus(msg) {
-    const el = document.getElementById('camStatus');
-    if (el) el.textContent = msg;
-  }
-
-  function stopCamera() {
-    if (torchOn && window.CamScanner) {
-      CamScanner.torch(false);
-      torchOn = false;
-    }
-    if (window.CamScanner) CamScanner.stop();
-    if (camIdle) camIdle.classList.remove('hidden');
-    if (btnTorch) btnTorch.classList.add('hidden');
-    const zoom = document.getElementById('camZoom');
-    if (zoom) zoom.classList.add('hidden');
-    if (btnCamToggle) btnCamToggle.textContent = '开始扫描';
-    if (camWrap) camWrap.classList.remove('flash');
-    setCamStatus('摄像头已关闭');
-  }
-
-  async function startCamera() {
-    clearCamError();
-    if (!window.CamScanner) {
-      showCamError('条码识别组件没有加载成功。请刷新本页后再点「开始扫描」。');
-      return;
-    }
-    btnCamToggle.disabled = true;
-    sawDecode = false;
-    setCamStatus('正在打开摄像头…');
-    try {
-      await CamScanner.start(camVideo, (payload) => {
-        if (onCameraRead(payload)) flashCam();
-      }, {
-        dupMs: scanDupMs(),
-        awayMs: 1500,
-        onFrame: (info) => {
-          if (sawDecode || !info) return;
-          if (info.frames === 1 || info.frames % 8 === 0) {
-            setCamStatus('摄像头已开，尚未识别到条码（已看 ' + info.frames + ' 帧）');
-          }
-        },
-      });
-      camIdle.classList.add('hidden');
-      btnCamToggle.textContent = '关闭摄像头';
-      if (!sawDecode) setCamStatus('摄像头已开，尚未识别到条码');
-      if (CamScanner.hasTorch()) btnTorch.classList.remove('hidden');
-      setupZoom();
-      placeGuide();
-      camVideo.addEventListener('loadedmetadata', placeGuide, { once: true });
-      setTimeout(placeGuide, 400);
-      unlockBeep();
-      addLog('摄像头已打开，对准商品条码', 'ok');
-    } catch (e) {
-      stopCamera();
-      showCamError(CamScanner.describeCameraError(e));
-    } finally {
-      btnCamToggle.disabled = false;
-    }
-  }
-
-  btnCamToggle.addEventListener('click', () => {
-    if (window.CamScanner && CamScanner.isRunning()) stopCamera();
-    else startCamera();
-  });
-
-  btnTorch.addEventListener('click', async () => {
-    if (!window.CamScanner) return;
-    torchOn = !torchOn;
-    const ok = await CamScanner.torch(torchOn);
-    if (!ok) {
-      torchOn = false;
-      addLog('这个浏览器不能打开手电筒', 'err');
-    }
-  });
-
-  document.getElementById('camZoom').addEventListener('click', (e) => {
-    const b = e.target.closest('button');
-    if (!b || b.classList.contains('hidden') || !window.CamScanner) return;
-    CamScanner.setZoom(Number(b.dataset.z));
-    document.querySelectorAll('#camZoom button').forEach((x) => x.classList.toggle('on', x === b));
-  });
-
-  camVideo.addEventListener('click', (e) => {
-    if (!window.CamScanner || !CamScanner.isRunning()) return;
-    const r = camVideo.getBoundingClientRect();
-    const size = CamScanner.videoSize();
-    const vw = size[0] || r.width;
-    const vh = size[1] || r.height;
-    const sc = Math.max(r.width / vw, r.height / vh);
-    const dw = vw * sc;
-    const dh = vh * sc;
-    const x = Math.min(1, Math.max(0, (e.clientX - r.left - (r.width - dw) / 2) / dw));
-    const y = Math.min(1, Math.max(0, (e.clientY - r.top - (r.height - dh) / 2) / dh));
-    CamScanner.focusAt(x, y);
-  });
-
-  function onCameraRead(payload) {
-    const text = typeof payload === 'string' ? payload : (payload && payload.text);
-    const format = typeof payload === 'string' ? '' : ((payload && payload.format) || '');
-    const print = typeof payload === 'string' ? true : !(payload && payload.print === false);
-    const clean = normalizeScanCode(text);
-    if (!clean) return false;
-    const rawEl = document.getElementById('lastRawValue');
-    if (rawEl) rawEl.textContent = clean;
-    sawDecode = true;
-    setCamStatus('已识别：' + clean + (format ? '（' + format + '）' : ''));
-    const now = Date.now();
-    const same = lastSubmit.code === clean;
-    if (same && !print) return false;
-    if (same && print && (now - lastSubmit.at) < scanDupMs()) {
-      addLog('忽略重复扫码: ' + clean);
-      return false;
-    }
-    lastSubmit = { code: clean, at: now };
-    if (format) addLog('识别到 ' + format + '：' + clean, 'ok');
-    handleScannedBarcode(clean, print);
-    return true;
-  }
-
-  function submitScan(raw) {
-    return onCameraRead(raw);
-  }
-
-  function toggleKeyboard() {
-    const willOpen = manualForm.classList.contains('hidden');
-    manualForm.classList.toggle('hidden');
-    if (willOpen) {
-      barcodeInput.focus();
-      unlockBeep();
-      addLog('已打开手输，输入后点确定（不会自动提交）');
-    } else {
-      addLog('已关闭手输');
-    }
-  }
-
-  document.getElementById('btnManual').addEventListener('click', toggleKeyboard);
-  manualForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    unlockBeep();
-    const raw = barcodeInput.value;
-    if (!normalizeScanCode(raw)) return;
-    submitScan(raw);
-    barcodeInput.value = '';
-  });
-
-  function isManualEntry() {
-    return !manualForm.classList.contains('hidden');
-  }
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) stopCamera();
-  });
-  window.addEventListener('pagehide', () => stopCamera());
-
-  if (window.IntersectionObserver) {
-    const scanCard = document.getElementById('scanCard');
-    const io = new IntersectionObserver((entries) => {
-      const vis = entries.some((entry) => entry.isIntersecting);
-      if (vis) scanSeen = true;
-      else if (scanSeen) stopCamera();
-    }, { threshold: 0.12 });
-    if (scanCard) io.observe(scanCard);
-  }
-
-  window.addEventListener('resize', () => {
-    if (window.CamScanner && CamScanner.isRunning()) placeGuide();
-  });
-
+  // ================= 初始化 =================
   window.addEventListener('DOMContentLoaded', () => {
     loadDatabaseFromStorage();
-    drawLabelPreview('示例商品名称 - 请先上传SKU表格', '1234567890128');
-    setBrowserHint();
+    drawLabelPreview("示例商品名称 - 请先上传SKU表格", "1234567890128");
+    focusScannerInput();
   });
 
+  // 份数同步显示
   printQtyInput.addEventListener('input', () => {
     reprintQtyText.textContent = printQtyInput.value || 1;
   });
@@ -862,10 +511,279 @@
     if (val > 200) val = 200;
     printQtyInput.value = val;
     reprintQtyText.textContent = val;
+    focusScannerInput();
   }
 
+  // 切换手动软键盘输入。手输模式不当作扫码枪，不空闲自动提交。
+  function toggleKeyboard() {
+    if (barcodeInput.getAttribute('inputmode') === 'none') {
+      barcodeInput.setAttribute('inputmode', 'text');
+      manualEntryMode = true;
+      cancelIdle();
+      barcodeInput.focus();
+      addLog("已切换为屏幕软键盘输入模式（不自动提交）");
+    } else {
+      barcodeInput.setAttribute('inputmode', 'none');
+      manualEntryMode = false;
+      barcodeInput.focus();
+      addLog("已切换为蓝牙扫码枪防遮挡模式");
+    }
+  }
 
-  function handleScannedBarcode(code, allowAuto) {
+  function isManualEntry() {
+    return manualEntryMode || barcodeInput.getAttribute('inputmode') === 'text';
+  }
+
+  // ================= 焦点自动锁定逻辑 =================
+  function focusScannerInput() {
+    if (!lockFocusChk.checked) return;
+    setTimeout(() => {
+      try { barcodeInput.focus({ preventScroll: true }); }
+      catch (e) { barcodeInput.focus(); }
+    }, 60);
+  }
+
+  function alertMsg(message) {
+    window.alert(message);
+    focusScannerInput();
+  }
+
+  function confirmMsg(message) {
+    const ok = window.confirm(message);
+    focusScannerInput();
+    return ok;
+  }
+
+  // 点击页面空白处自动把焦点拉回扫码框
+  document.addEventListener('click', (e) => {
+    unlockBeep();
+    const tag = e.target.tagName.toLowerCase();
+    if (tag !== 'input' && tag !== 'button' && tag !== 'label') {
+      focusScannerInput();
+    }
+  });
+
+  barcodeInput.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (!lockFocusChk.checked) return;
+      const active = document.activeElement;
+      if (isOtherTextField(active)) return;
+      focusScannerInput();
+    }, 80);
+  });
+
+  window.addEventListener('focus', () => focusScannerInput());
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) focusScannerInput();
+  });
+
+  // ================= 扫码枪：回车立即提交 + 无回车空闲提交 + 页面级捕获 =================
+  function isOtherTextField(el) {
+    if (!el || el === barcodeInput) return false;
+    if (el.isContentEditable) return true;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === 'INPUT') {
+      const type = (el.type || 'text').toLowerCase();
+      const nonText = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'range', 'color', 'hidden', 'image'];
+      return nonText.indexOf(type) === -1;
+    }
+    return false;
+  }
+
+  function isEnterKey(e) {
+    return e.key === 'Enter' || e.key === 'NumpadEnter' || e.keyCode === 13;
+  }
+
+  function cancelIdle() {
+    idleEpoch++;
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function scheduleIdle() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (isManualEntry() || !burstFast) return;
+    const epoch = idleEpoch;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (epoch !== idleEpoch) return;
+      if (isManualEntry() || !burstFast) return;
+      if (normalizeScanCode(pendingCode).length < scanMinAutoLen()) return;
+      commitScan('idle');
+    }, scanIdleMs());
+  }
+
+  function mirrorPending() {
+    mirrored = pendingCode;
+    if (barcodeInput.value !== pendingCode) barcodeInput.value = pendingCode;
+  }
+
+  function appendChars(chars) {
+    if (!chars) return;
+    const now = (window.performance && performance.now) ? performance.now() : Date.now();
+    const gap = lastCharAt ? now - lastCharAt : 0;
+    if (!pendingCode) {
+      burstFast = true;
+    } else if (gap > 800) {
+      pendingCode = '';
+      burstFast = true;
+    } else if (chars.length > 1) {
+      burstFast = true;
+    } else if (gap > scanFastGapMs()) {
+      burstFast = false;
+    }
+    lastCharAt = now;
+    pendingCode += chars;
+    mirrorPending();
+    if (!isManualEntry() && burstFast) scheduleIdle();
+    else cancelIdle();
+  }
+
+  function ingest(text) {
+    const parts = String(text).split(/([\r\n\t])/);
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p === '\r' || p === '\n') commitScan('enter');
+      else if (p === '\t') commitScan('tab');
+      else if (p) appendChars(p);
+    }
+  }
+
+  function pullInputIntoPending() {
+    const val = barcodeInput.value || '';
+    if (!val) return;
+    if (!pendingCode || (val.startsWith(pendingCode) && val.length >= pendingCode.length)) {
+      pendingCode = val;
+    }
+  }
+
+  function showLastRaw(raw, why) {
+    const labels = { enter: '回车', tab: 'Tab', idle: '停顿' };
+    const vis = String(raw)
+      .replace(/\\/g, '\\\\')
+      .replace(/\r/g, '\\r')
+      .replace(/\n/g, '\\n')
+      .replace(/\t/g, '\\t');
+    const el = document.getElementById('lastRawValue');
+    if (el) el.textContent = vis + '（' + (labels[why] || why) + '）';
+  }
+
+  function commitScan(why) {
+    cancelIdle();
+    if (commitGuard) return;
+    pullInputIntoPending();
+    const raw = pendingCode;
+    pendingCode = '';
+    mirrored = '';
+    lastCharAt = 0;
+    burstFast = true;
+    barcodeInput.value = '';
+    if (!raw) return;
+    commitGuard = true;
+    try {
+      showLastRaw(raw, why);
+      const clean = normalizeScanCode(raw);
+      if (!clean) {
+        focusScannerInput();
+        return;
+      }
+      const now = Date.now();
+      if (clean === lastSubmit.code && (now - lastSubmit.at) < scanDupMs()) {
+        addLog('忽略重复扫码: ' + clean);
+        focusScannerInput();
+        return;
+      }
+      lastSubmit = { code: clean, at: now };
+      handleScannedBarcode(clean);
+      focusScannerInput();
+    } finally {
+      commitGuard = false;
+    }
+  }
+
+  // capture-phase: page-wide HID wedge. 其它文本框里的正常打字、以及手输软键盘，不当作条码。
+  document.addEventListener('keydown', (e) => {
+    if (isManualEntry()) {
+      if (isEnterKey(e) && (e.target === barcodeInput || document.activeElement === barcodeInput)) {
+        e.preventDefault();
+        pendingCode = barcodeInput.value;
+        commitScan('enter');
+      }
+      return;
+    }
+    const active = document.activeElement;
+    if (isOtherTextField(active) || isOtherTextField(e.target)) return;
+
+    if (isEnterKey(e)) {
+      if (!pendingCode && !barcodeInput.value && e.target !== barcodeInput && active !== barcodeInput) return;
+      e.preventDefault();
+      e.stopPropagation();
+      pullInputIntoPending();
+      commitScan('enter');
+      return;
+    }
+    if (e.key === 'Tab') {
+      if (!pendingCode && !barcodeInput.value) return;
+      e.preventDefault();
+      e.stopPropagation();
+      pullInputIntoPending();
+      commitScan('tab');
+      return;
+    }
+    if (e.repeat) return;
+    if (e.isComposing || e.key === 'Unidentified' || e.key === 'Process' || e.keyCode === 229) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!e.key || e.key.length !== 1) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    lastKeyChar = e.key;
+    lastKeyAt = (window.performance && performance.now) ? performance.now() : Date.now();
+    appendChars(e.key);
+  }, true);
+
+  document.addEventListener('input', (e) => {
+    if (e.target !== barcodeInput) return;
+    if (inInput) return;
+    const val = barcodeInput.value;
+    if (isManualEntry()) {
+      pendingCode = val;
+      mirrored = val;
+      cancelIdle();
+      return;
+    }
+    if (val === pendingCode || val === mirrored) return;
+    let extra;
+    let reset = false;
+    if (pendingCode && val.startsWith(pendingCode)) extra = val.slice(pendingCode.length);
+    else {
+      extra = val;
+      reset = true;
+    }
+    if (!extra) return;
+    const now = (window.performance && performance.now) ? performance.now() : Date.now();
+    if (extra === lastKeyChar && (now - lastKeyAt) < 40) return;
+    inInput = true;
+    try {
+      if (reset) {
+        pendingCode = '';
+        mirrored = '';
+        lastCharAt = 0;
+        burstFast = true;
+      }
+      ingest(extra);
+    } finally {
+      inInput = false;
+    }
+  }, true);
+
+  function handleScannedBarcode(code) {
     const cleanCode = normalizeScanCode(code);
     if (!cleanCode) return;
     const found = lookupProducts(cleanCode);
@@ -911,7 +829,7 @@
       return;
     }
 
-    showMatchedAndMaybePrint(cleanCode, found.matches[0], allowAuto !== false);
+    showMatchedAndMaybePrint(cleanCode, found.matches[0], true);
   }
 
   function showMatchedAndMaybePrint(cleanCode, item, allowAuto) {
@@ -976,7 +894,7 @@
     return String((10 - (sum % 10)) % 10);
   }
 
-  // UPC-E → UPC-A。8 位（数字系统 + 6 位 + 校验），或只读到的 6 位本体。
+  // UPC-E → UPC-A。8 位（数字系统 + 6 位 + 校验）或扫码枪只输出的 6 位本体。
   function expandUpcE(code) {
     if (!/^\d+$/.test(code)) return null;
     let ns, d, check;
@@ -1066,7 +984,7 @@
 
   // ================= 60x40mm 标签 Canvas 绘制 =================
   // 203 DPI 下：60mm = 480px, 40mm = 320px
-  // 每张标签画到自己的离屏画布，下一次重画预览时不会改掉还在排队的打印内容。
+  // 每张标签画到自己的离屏画布，下一枪重画预览时不会改掉还在排队的打印内容。
   function drawLabelPreview(productName, barcodeText) {
     return drawLabelOffscreen(productName, barcodeText);
   }
@@ -1266,7 +1184,7 @@
     addLog("打印机蓝牙已断开", 'err');
   }
 
-  // 后台打印：不 await，扫描处理可以马上返回，接着扫下一个。
+  // 后台打印：不 await，扫描处理函数可以马上返回接收下一枪。
   function enqueuePrint(canvasPromise, copies) {
     if (!btCharacteristic) {
       alertMsg("请先点击顶部【连接 HM-A300E】按钮连接打印机！");
@@ -1820,12 +1738,8 @@
     importArrayBuffer: importArrayBuffer,
     importCsvText: (text) => importWorkbook(workbookFromCsvText(text)),
     setPrinter: (ch) => { btCharacteristic = ch; },
-    submitScan: (code) => submitScan(code),
-    onCameraRead: (payload) => onCameraRead(payload),
+    getPending: () => pendingCode,
     isManual: () => isManualEntry(),
-    stopForLeave: () => stopCamera(),
-    browserHintText: (env) => (window.CamScanner ? CamScanner.browserHintText(env) : ''),
-    describeCameraError: (e) => (window.CamScanner ? CamScanner.describeCameraError(e) : ''),
     lastImport: null
   };
 </script>

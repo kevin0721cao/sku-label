@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node tests/scan-camera.test.mjs"
+    "test": "node tests/scan-wedge.test.mjs"
   },
   "devDependencies": {
     "playwright": "^1.49.1"
